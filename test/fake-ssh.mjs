@@ -24,8 +24,29 @@
 // line $FAKE_GROUP holds, so what it starts ends with the test process,
 // though a timeout kills only this (#320).
 import { spawnSync } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+
+function readExactStdin(bytes) {
+  if (bytes <= 0) return Buffer.alloc(0);
+  const out = Buffer.alloc(bytes);
+  let offset = 0;
+  while (offset < bytes) {
+    let n;
+    try {
+      n = readSync(0, out, offset, bytes - offset, null);
+    } catch (error) {
+      if (error && error.code === "EAGAIN") {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+        continue;
+      }
+      throw error;
+    }
+    if (n <= 0) break;
+    offset += n;
+  }
+  return out.subarray(0, offset);
+}
 import { ownedFoldersEnv, pathWithHostStubs, refusalForRealHostTools } from "./host-stubs.mjs";
 
 function appendLog(root, line) {
@@ -126,11 +147,17 @@ if (existsSync(join(root, "windows", host))) {
   }
   const tmp = join(home, "tmp");
   mkdirSync(tmp, { recursive: true });
-  const stage = /GetTempPath\(\)\) '([^']+)';\$f=/.exec(command);
+  const stage = /GetTempPath\(\)\) '([^']+)';(?:\$f=.*\$rem=(\d+);|\[IO\.File\]::WriteAllBytes\(\$p,\[byte\[\]\]@\(\)\))/.exec(command);
   const staged = /GetTempPath\(\)\) '([^']+)';\$s=/.exec(command);
   const encoded = /FromBase64String\('([A-Za-z0-9+/=]*)'\)/.exec(command);
   if (stage) {
-    writeFileSync(join(tmp, stage[1]), readFileSync(0));
+    const stageOverride = join(root, "stage-override", host);
+    if (existsSync(stageOverride)) {
+      const override = spawnSync("sh", [stageOverride, stage[1], stage[2] ?? "0"], { cwd: home, stdio: "inherit" });
+      process.exit(override.status ?? 1);
+    }
+    const bytes = stage[2] === undefined ? 0 : Number(stage[2]);
+    writeFileSync(join(tmp, stage[1]), readExactStdin(bytes));
     process.exit(0);
   }
   const text = staged ? readFileSync(join(tmp, staged[1]), "utf8") : encoded ? Buffer.from(encoded[1], "base64").toString("utf8") : command;

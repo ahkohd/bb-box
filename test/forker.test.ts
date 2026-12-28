@@ -3,10 +3,11 @@ import "./check-test-machine.mjs";
 
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { startChild, type ChildLike } from "../src/transports/forker.ts";
+import { startChild, stopForker, type ChildLike } from "../src/transports/forker.ts";
+import { CommandLine } from "../src/transports/process.ts";
 import { isSignallablePid, timedSpawn } from "../src/transports/spawns.ts";
 import { stopBuildScript } from "../src/backends/tart/host.ts";
 import { tempDir } from "./helpers.ts";
@@ -135,4 +136,46 @@ test("only a positive whole process ID is ever signalled: never 0, which is the 
   assert.equal(isSignallablePid(4242), true);
   assert.doesNotMatch(stopBuildScript(0), /kill/);
   assert.match(stopBuildScript(4242), /kill -TERM 4242/);
+});
+
+test("keepStdinOpen holds stdin open until exit and closes it on timeout or abort in both forker and direct spawn", async () => {
+  const previous = process.env.BB_BOX_DIRECT_SPAWN;
+  try {
+    for (const direct of ["0", "1"]) {
+      process.env.BB_BOX_DIRECT_SPAWN = direct;
+      if (direct === "1") stopForker();
+      const line = new CommandLine({ argv: (script) => ["sh", "-c", script], posix: false });
+      const readExact = "n=$(dd bs=1 count=5 2>/dev/null); printf '%s' \"$n\"";
+      const ok = await line.run(readExact, { stdin: Buffer.from("hello"), keepStdinOpen: true, timeoutMs: 3_000 });
+      assert.equal(ok.exitCode, 0);
+      assert.equal(ok.stdout, "hello");
+
+      const dir = tempDir(`keepopen-tmo-${direct}`);
+      const pidFile = join(dir, "pid");
+      const timed = await line.run(`echo $$ > '${pidFile}'; exec cat`, { stdin: Buffer.from("hold"), keepStdinOpen: true, timeoutMs: 250 });
+      assert.equal(timed.timedOut, true);
+      const pid = Number(readFileSync(pidFile, "utf8").trim());
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      assert.throws(() => process.kill(pid, 0));
+
+      const abortDir = tempDir(`keepopen-abort-${direct}`);
+      const abortPidFile = join(abortDir, "pid");
+      const controller = new AbortController();
+      const pending = line.run(`echo $$ > '${abortPidFile}'; exec cat`, { stdin: Buffer.from("hold"), keepStdinOpen: true, signal: controller.signal });
+      for (let i = 0; i < 40; i++) {
+        try {
+          if (readFileSync(abortPidFile, "utf8").trim()) break;
+        } catch {}
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      controller.abort(new Error("cancelled"));
+      await assert.rejects(pending, /cancelled/);
+      const abortPid = Number(readFileSync(abortPidFile, "utf8").trim());
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      assert.throws(() => process.kill(abortPid, 0));
+    }
+  } finally {
+    if (previous === undefined) delete process.env.BB_BOX_DIRECT_SPAWN;
+    else process.env.BB_BOX_DIRECT_SPAWN = previous;
+  }
 });

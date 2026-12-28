@@ -1,0 +1,57 @@
+# 160: results
+
+Measured on 28 December 2026 from a Linux client (OpenSSH 9.6p1, Node 24.21) to a Windows 11 10.0.26300 VM (8 cores, 16 GiB, PowerShell 7.6.6, `OpenSSH_for_Windows_9.5p2`). "Before" is commit `81459456`, "after" is this decision. SSH `MaxStartups` refusals (exit 255, tracked separately in #1799) are counted apart from hangs.
+
+## Cause isolation (plain `ssh` and debug `sshd`)
+
+- Debug `sshd.exe -d -d -d` at 5 together with 14,000-byte stdin: 4 of 30 hung. All 4 hung PowerShell processes received all 14,000 bytes in 20 to 38 ms and received EOF at the same millisecond when `ssh -O exit` closed the shared connection. All 4 hung channels (and 0 of 26 succeeding channels) logged `chan_shutdown_write: channel <n>: close() failed for fd -1 [i0 o1]: Interrupted function call` beside `Received SIGCHLD`.
+- Pipe buffer boundary at 5 together on a shared connection (50 commands each): 0 B: 0/50 hung, 100 B: 0/50, 4,000 B: 0/50, 4,096 B: 0/50, **4,097 B: 9/50**, 8,192 B: 8/50, 14,000 B: 9/50.
+- Shared vs direct at 5 together (14,000 B): shared 8/50 and 9/50 hung; direct (`ControlPath=none`) 0/50 hung. Asymmetric c=2 (14,000 B reader and fast `exit 0` sibling): shared 9/40 hung; direct 0/40 hung. Shared c=1: 0/40 hung.
+- Exact byte count with stdin held open on debug `sshd.exe -d -d -d`: 50/50 ok at c=5 and 40/40 ok at asymmetric c=2, with 0 `close() failed` lines across 129 `SIGCHLD` events.
+- PowerShell startup at 20 together (60 commands, 58 ok and 2 exit 255): min 844 ms, p50 1,604 ms, p95 8,893 ms, max 9,091 ms.
+
+## Runs through BB Box, before and after
+
+| Case | Commands | Before hung (exit 255) | After hung (exit 255) |
+| --- | --- | --- | --- |
+| Staged 14,000-char run, 1 together | 5 | 0 (0) | 0 (0) |
+| Staged 14,000-char run, 2 together | 10 | 0 (0) | 0 (0) |
+| Staged 14,000-char run, 5 together | 25 | 6 (0) | 0 (0) |
+| Staged 14,000-char run, 10 together | 50 | 10 (0) | 0 (0) |
+| Staged 14,000-char run, 20 together | 100 | 13 (7) | 0 (5) |
+| `box_run` jobs (1,500-char script), 20 together | 100 before, 140 after | 18 (3) | 0 (6) |
+| `box_run` jobs (14,000-char staged script), 20 together | 140 after | - | 0 (2) |
+| Staged 14,000-char asymmetric c=2 | 40 | - | 0 (0) |
+| `writeFile` 14 KB, 5 together | 50 | 15 (0) | 0 (0) |
+| `writeFileSummed` 14 KB, 5 together | 50 | 3 (0) | 0 (0) |
+| `writeFileSummed` 14 KB, asymmetric c=2 | 40 | 9 (0) | 0 (0) |
+| `writePart` 14 KB (streamed, direct `ssh.spawn`), 5 together | 50 | 0 (0) | 0 (0) |
+| User stdin in command, 0 / 4,096 / 4,097 / 14,000 B (asym c=2) | 40 each | 0 / 0 / 0 / 0 (3/50 at c=5 14 KB) | 0 / 0 / 0 / 0 |
+| User stdin in job, 0 / 4,096 / 4,097 / 14,000 B (asym c=2) | 50, 50, 40, 40 before; 40 each after | 0 / 0 / 40 / 40 | 0 / 0 / 0 / 0 |
+
+Forced non-arrival (`stageCommand` expecting 14,000 B with 3 s progress stall timeout, 100 B sent and stdin held open): exited 1 in 3,519 ms with `bb-box: the command did not run: no input arrived within 3 s.`. Across all 1,021 after-fix runs plus the forced non-arrival run, 0 staged `.ps1` files and 0 PowerShell processes stayed behind.
+
+## Windows job command length (no gzip)
+
+Measured with realistic variable names (`SAMPLE_SERVICE_API_TOKEN_01..20`), 4 box env vars and `BB_THREAD_ID`, and a 15-char script (before) or empty script (after). "Max script" is the longest ASCII script that fits within 32,000 characters without staging.
+
+| Variables | Finished jobs | Before length | Before max script | After length | After max script | After with 4,000-char script |
+| --- | --- | --- | --- | --- | --- | --- |
+| 0 | 0 | 17,507 | 6,115 | 12,186 | 14,861 | 17,518 |
+| 0 | 13 | 19,567 | 5,245 | 12,562 | 14,579 | 17,894 |
+| 0 | 50 | 25,439 | 2,768 | 13,202 | 14,098 | 18,534 |
+| 8 | 0 | 30,059 | 818 | 24,738 | 5,445 | 30,074 |
+| 8 | 13 | 32,123 | 0 (over limit) | 25,114 | 5,163 | 30,450 |
+| 8 | 50 | 37,995 | 0 (over limit) | 25,758 | 4,682 | 31,090 |
+| 20 | 0 | 30,587 | 596 | 25,266 | 5,049 | 30,602 |
+| 20 | 13 | 32,651 | 0 (over limit) | 25,642 | 4,767 | 30,978 |
+| 20 | 50 | 38,523 | 0 (over limit) | 26,286 | 4,286 | 31,618 |
+
+## Windows job behaviour parity and trivial command speed
+
+All 12 side-by-side cases matched before and after on the Windows 11 VM: `exit 0`, `exit 7`, native exit code 9, failing cmdlet, parse error, `param` at top, `using` at top, non-ASCII text with curly and ASCII single quotes, single- and double-quoted here-strings, `\r\n`/`\r`/`\n` line endings, `$PSScriptRoot` (empty), and env load order before `cwd`. `Start-Detached` inside a job succeeded, and process-tree timeout killed child processes (child PID gone after timeout).
+
+Trivial command (`Write-Output ok`), interleaved 30 runs before and 30 runs after on the same warm VM:
+
+- Before median: 270 ms (min 246 ms, p90 277 ms)
+- After median: 268 ms (min 243 ms, p90 286 ms)

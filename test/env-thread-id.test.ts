@@ -239,9 +239,8 @@ test("command drops an inherited BB_THREAD_ID before sourcing the env file, incl
   const desktopInner = Buffer.from(/FromBase64String\(''([A-Za-z0-9+/=]+)''\)/.exec(winDesktop)![1]!, "base64").toString("utf8");
   assert.ok(desktopInner.includes(winClear));
   const winJob = command("windows", "Get-Process", { job: { id: "0123456789ab", forget: [], prune: false } });
-  const jobFile = Buffer.from(/FromBase64String\('([A-Za-z0-9+/=]+)'\)\);/.exec(winJob)![1]!, "base64").toString("utf8");
-  const jobInner = Buffer.from(/FromBase64String\('([A-Za-z0-9+/=]+)'\)/.exec(jobFile)![1]!, "base64").toString("utf8");
-  assert.ok(jobInner.includes(winClear));
+  const jobBody = /\$bbBody='((?:[^']|'')*)';/.exec(winJob)![1]!.replaceAll("''", "'");
+  assert.ok(jobBody.includes(winClear));
 });
 
 test("a box_run whose env file write fails while the command exits 0 does not record the stamp, so the next sweep still rewrites the file", async () => {

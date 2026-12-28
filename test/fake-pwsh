@@ -7,5 +7,6 @@
 case "$2" in
 *"taskkill /F /PID"* | *"taskkill /T /F /PID"*) sleep 1.5 ;;
 *"New-Object -ComObject Schedule.Service"*) echo "a scheduled task" ;;
+*"exit 4"*) exit 4 ;;
 esac
 exit 1

@@ -6819,6 +6819,7 @@ export class Boxes {
   /** Turns an unreachable box into a message that says why, after checking its power. */
   async #reach<T>(box: BoxRecord, task: (transport: CommandTransport) => Promise<T>, signal?: AbortSignal): Promise<T> {
     const transport = await this.#command(box);
+    signal?.throwIfAborted();
     let result: T;
     try {
       result = await task(transport);
@@ -6882,18 +6883,20 @@ export class Boxes {
     const session = options.session === "desktop" && !capabilities.command?.inDesktopSession ? "desktop" : "default";
     const fresh = this.#deps.reach?.notAnswering(box.id) ? Symbol() : undefined;
     const access = await this.#envFileBuilt(box, fresh);
+    options.signal?.throwIfAborted();
     const env = access?.env;
     // A Windows command in the desktop session runs through a scheduled task, which has no job yet.
     const jobs = options.job && !(capabilities.os === "windows" && session === "desktop") ? this.#jobsOf(box.id) : null;
     const maxOutputBytes = options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
     const job = jobs && options.job ? { id: options.job, forget: [...jobs.received], prune: !jobs.pruned, maxOutputBytes } : undefined;
+    const hasStdin = hasNonEmptyInput(options.stdin);
     options.onSend?.();
     // Every box stops a command at its timeout itself; bb-box's own comes a moment later.
     const inBox = options.timeoutMs;
     const result = await this.#reach(
       box,
       (transport) =>
-        transport.run(command(capabilities.os, script, { cwd: options.cwd, session, env, timeoutMs: inBox, job }), {
+        transport.run(command(capabilities.os, script, { cwd: options.cwd, session, env, timeoutMs: inBox, job, hasStdin }), {
           stdin: options.stdin,
           timeoutMs: inBox === undefined ? options.timeoutMs : inBox + LOCAL_TIMEOUT_GRACE_MS,
           signal: options.signal,
@@ -6926,10 +6929,11 @@ export class Boxes {
   async runOwn(box: BoxRecord, script: string, options: { session?: Session; stdin?: string | Uint8Array; timeoutMs: number; maxOutputBytes?: number; signal?: AbortSignal }): Promise<RunResult> {
     const capabilities = box.capabilities;
     const session = options.session === "desktop" && !capabilities.command?.inDesktopSession ? "desktop" : "default";
+    const hasStdin = hasNonEmptyInput(options.stdin);
     return this.#reach(
       box,
       (transport) =>
-        transport.run(command(capabilities.os, script, { session, timeoutMs: options.timeoutMs }), {
+        transport.run(command(capabilities.os, script, { session, timeoutMs: options.timeoutMs, hasStdin }), {
           stdin: options.stdin,
           timeoutMs: options.timeoutMs + LOCAL_TIMEOUT_GRACE_MS,
           signal: options.signal,
@@ -7737,4 +7741,9 @@ export class Boxes {
     for (const controller of this.#rebuilds.values()) controller.abort(new BoxError("restarting", `${PRODUCT} is stopping.`));
     await this.idle();
   }
+}
+
+function hasNonEmptyInput(stdin: string | Uint8Array | undefined): boolean {
+  if (stdin === undefined) return false;
+  return typeof stdin === "string" ? stdin.length > 0 : stdin.byteLength > 0;
 }

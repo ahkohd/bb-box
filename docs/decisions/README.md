@@ -164,3 +164,4 @@ which records still stand as written. The current design as a whole is in
 | [157](157-linux-vm-templates-disable-kvm-async-page-faults.md) | Linux VM templates disable KVM async page faults and stay halted on panic | Accepted; extends 057; [results](157-results.md) |
 | [158](158-a-boxs-commands-get-every-variable-unless-a-person-chooses.md) | A box's commands get every variable BB has unless a person chooses otherwise | Accepted; supersedes 155; partly supersedes 142 and 143 on which names pass; partly superseded by 159 on a failed write |
 | [159](159-a-command-loads-its-variables-from-the-text-it-carries.md) | A command loads its variables from the text it carries | Accepted; partly supersedes 158; [results](159-results.md) |
+| [160](160-windows-stdin-reads-exact-bytes-without-early-eof.md) | Windows stdin transfers read exact bytes without early EOF | Accepted; [results](160-results.md) |

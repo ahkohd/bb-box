@@ -18,7 +18,7 @@ import { BoxError, Boxes, ChangedHands, OPERATOR, SPARES, changedHandsForPanel, 
 import type { GeneralConfig } from "../src/core/config.ts";
 import { ACCESS_CHECK_EXITS, ENV_NOT_LOADED, DESKTOP_EXITS, JOBS_DIR, MAC_CLIPBOARD, MAC_LAUNCHER, WINDOWS_CLIPBOARD, accessCheck, accessSetup, accessSetupMs, clipboardCommands, command, envScript, jobScript, newJobId } from "../src/core/in-box.ts";
 import { READER_SOURCE, READER_TYPE } from "../src/core/windows-access.ts";
-import { powershellCommand } from "../src/transports/powershell.ts";
+import { COMMAND_LIMIT, NO_DETACH, desktopScript, powershellCommand } from "../src/transports/powershell.ts";
 import { Capture, LOADS_ENV, endMarked } from "../src/transports/process.ts";
 import { parseSizeChanges } from "../src/core/sizes.ts";
 import { failure, gpuRoomText, seenByAgent } from "../src/plugin/tools.ts";
@@ -1276,22 +1276,21 @@ test("a Windows command with a job starts outside sshd's job, through WMI and cm
   const env = "$env:FOO = 'bar'";
   const script = command("windows", "Get-Process", { cwd: "C:\\work", env, timeoutMs: 1_500, job: { id: "0123456789ab", forget: ["ba9876543210"], prune: true } });
   assert.ok(!script.includes("ping -n"), "no watchdog in the session: the job's own keeps the timeout");
-  assert.match(script, /Remove-Item -Recurse -Force -LiteralPath \(Join-Path \$HOME '\.local\\state\\bb-box\\jobs\\ba9876543210'\)/, "a job whose result BB Box has goes");
+  assert.match(script, /foreach\(\$j in 'ba9876543210' -split ' '\)\{Remove-Item -Recurse -Force -LiteralPath \(Join-Path \$bbJobs \$j\) -ErrorAction Ignore\};/, "a job whose result BB Box has goes");
   assert.match(script, /Where-Object LastWriteTime -lt \(Get-Date\)\.AddDays\(-7\)/, "old jobs go");
   assert.match(script, /\$bbCl='cmd \/d \/v:on \/s \/c '.*' <'\+\$q\+\(Join-Path \$bbJob 'in'\).*' & echo !errorlevel!>'/);
   assert.match(script, /\$bbR=Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @\{CommandLine=\$bbCl;.*if\(\$bbR\.ReturnValue -ne 0 -or -not \$bbR\.ProcessId\)\{.*exit 1\}/, "a job Windows did not start fails at once, not waits for ever");
   assert.match(script, /if\(\$p\.ProcessName -ne ''cmd''\)\{\$p=\$null\};if\(\$p -and -not \$p\.WaitForExit\(1500\)\)\{taskkill \/T \/F \/PID \$p\.Id/, "the watchdog holds cmd's handle and stops its tree at the timeout");
   assert.match(script, /try\{\(Get-Process -Id \$bbCmd -ErrorAction Stop\)\.WaitForExit\(\)\}catch\{\};/, "the session waits on cmd's handle");
-  assert.ok(!script.includes("Start-Detached"), "no Start-Detached, whose search for its process took 190 ms");
+  assert.ok(!script.includes("Start-Detached -Command") && !script.includes("Start-Detached {"), "the launcher starts the job through WMI, not Start-Detached");
   // Each WMI start hides its console, which in the desktop session would be a window over the desktop (#916).
-  assert.equal(script.match(/Win32_Process -MethodName Create -Arguments @\{[^}]*ProcessStartupInformation=\(New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @\{ShowWindow=\[uint16\]0\}\)\}/g)?.length, 2, "the job and its watchdog");
+  assert.equal(script.match(/Win32_Process -MethodName Create -Arguments @\{[^}]*ProcessStartupInformation=\(New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @\{ShowWindow=\[uint16\]0\}\)\}/g)?.length, 3, "Start-Detached in the job script, the job and its watchdog");
   assert.ok(!command("windows", "x", { job: { id: "0123456789ab", forget: [], prune: false } }).includes("taskkill"), "no timeout, no watchdog");
   assert.match(script, /exit \[int\]\(Get-Content -Raw -LiteralPath \$bbStatus\)$/);
-  assert.ok(script.startsWith("$bbBoxEnv = Join-Path $HOME '.config/bb-box/env.ps1'; $bbBoxText = '$env:FOO = ''bar'''; "), "the env file is written before the job starts");
+  assert.ok(script.startsWith(`${NO_DETACH}$bbBoxEnv = Join-Path $HOME '.config/bb-box/env.ps1'; $bbBoxText = '$env:FOO = ''bar'''; `), "the env file is written before the job starts");
   // The file the runner runs is the command as the transport would wrap it: the env file, the directory, the script.
-  const file = Buffer.from(/FromBase64String\('([A-Za-z0-9+/=]+)'\)\)\)\);/.exec(script)![1]!, "base64").toString("utf8");
-  const inner = Buffer.from(/FromBase64String\('([A-Za-z0-9+/=]+)'\)/.exec(file)![1]!, "base64").toString("utf8");
-  assert.match(inner, /Create\(\$bbBoxText\)\) \} catch .*; Set-Location -LiteralPath 'C:\\work' -ErrorAction Stop; Get-Process\n/);
+  assert.match(script, /\$bbBody='\[Environment\]::SetEnvironmentVariable\(''BB_THREAD_ID'', \$null\); try \{ \. \(\[scriptblock\]::Create\(\$bbBoxText\)\) \} catch .*Set-Location -LiteralPath ''C:\\work'' -ErrorAction Stop; Get-Process\n/);
+  assert.doesNotMatch(powershellCommand(script), /^[^&]*function Start-Detached/, "the outer command omits Start-Detached because only the job script calls it");
   // A command in the desktop session has no job.
   assert.ok(!command("windows", "Get-Process", { session: "desktop", job: { id: "0123456789ab", forget: [], prune: false } }).includes("Start-Detached -Command"));
 
@@ -1299,6 +1298,35 @@ test("a Windows command with a job starts outside sshd's job, through WMI and cm
   assert.match(read, /^\$d=\(Join-Path \$HOME '\.local\\state\\bb-box\\jobs\\0123456789ab'\);if\(-not \(Test-Path -LiteralPath \$d\)\)\{exit 3\};/);
   assert.match(read, /bbEmit \$o \(Join-Path \$d 'out'\) 4096;bbEmit \$e \(Join-Path \$d 'err'\) 4096;exit 4$/);
   assert.throws(() => jobScript("../x", 4, "windows"), /is not a job ID/);
+});
+
+test("a Windows job stays under the command limit with 20 variable names, 50 finished jobs and a 4,000-character script, and skips stdin reads when given no stdin", () => {
+  const names = Array.from({ length: 20 }, (_, i) => `SAMPLE_SERVICE_API_TOKEN_${String(i + 1).padStart(2, "0")}`);
+  const env = envScript(
+    "windows",
+    { BB_BOX_ID: "bx1234567890ab", BB_BOX_KIND: "windows-desktop", BB_BOX_NAME: "box-1", BB_HOST_ID: "host_1234567890" },
+    { names, parent: "host-daemon/dist/daemon-bundle" },
+    { BB_THREAD_ID: "thr_1234567890" },
+  );
+  const forget = Array.from({ length: 50 }, (_, i) => i.toString(16).padStart(12, "0"));
+  const jobNoStdin = command("windows", "x".repeat(4_000), {
+    env,
+    timeoutMs: 600_000,
+    job: { id: "0123456789ab", forget, prune: false },
+    hasStdin: false,
+  });
+  const encoded = powershellCommand(jobNoStdin);
+  assert.ok(encoded.length <= COMMAND_LIMIT, `length ${encoded.length} exceeded ${COMMAND_LIMIT}`);
+  assert.ok(!jobNoStdin.includes("OpenStandardInput"), "empty input file avoids reading stdin");
+  assert.match(jobNoStdin, /\[IO\.File\]::WriteAllBytes\(\(Join-Path \$bbJob 'in'\),\[byte\[\]\]@\(\)\)/);
+  const jobWithStdin = command("windows", "Write-Output ok", {
+    job: { id: "0123456789ab", forget: [], prune: false },
+    hasStdin: true,
+  });
+  assert.match(jobWithStdin, /\[Console\]::OpenStandardInput\(\)\.CopyTo\(\$f\)/);
+  assert.ok(!desktopScript("Write-Output ok", 5_000, undefined, false).includes("OpenStandardInput"));
+  assert.match(desktopScript("Write-Output ok", 5_000, undefined, false), /\[IO\.File\]::WriteAllBytes\("\$bbDir\\in", \[byte\[\]\]@\(\)\)/);
+  assert.throws(() => command("windows", "ok", { job: { id: "0123456789ab", forget: ["../bad"], prune: false } }), /is not a job ID/);
 });
 
 test("a Windows command starts a watchdog that stops it in the box at its timeout", async () => {

@@ -30,7 +30,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { makeTempFolder, shortTempBase } from "../core/temp-folders.ts";
 import { CommandLine, PROBE, failure, quote, type CommandFailure } from "./process.ts";
-import { COMMAND_LIMIT, powershellCommand, readFileScript, readFileSummedScript, scriptText, splitSummedRead, stageCommand, stagedCommand, stagedName, writeFileScript, writeFileSummedScript } from "./powershell.ts";
+import { COMMAND_LIMIT, NO_DETACH, STAGE_STALL_MS, powershellCommand, readFileScript, readFileSummedScript, scriptText, splitSummedRead, stageCommand, stagedCommand, stagedName, writeFileScript, writeFileSummedScript } from "./powershell.ts";
 import { openRoute } from "./route.ts";
 import { openTerminal } from "./terminal.ts";
 import {
@@ -184,6 +184,7 @@ export interface SshOptions {
   /** After a command's connection is lost, how long the box has to answer again before it counts as unreachable. */
   readonly lostWaitMs?: number;
   readonly readStallMs?: number;
+  readonly stageTimeoutMs?: number;
   readonly loginBackoff?: LoginBackoff;
   readonly countAnyLoginFailure?: boolean;
   readonly onConnected?: (access: SshAccess) => void;
@@ -204,7 +205,18 @@ const SHARE_MAX_SESSIONS = 8;
 /** After a shared connection could not be made, commands dial alone for this long. */
 const SHARE_RETRY_MS = 5_000;
 const SHARE_START_TIMEOUT_MS = 15_000;
+export const STAGE_TIMEOUT_MS = 60_000;
+const STAGING_PREFIX = /^bb-box:\s*the command did not run:\s*/i;
 const REMOVAL_RACING_SOCKETS = { recursive: true, force: true, maxRetries: 10, retryDelay: 50 } as const;
+
+function stdinByteLength(stdin: string | Uint8Array | undefined): number {
+  if (stdin === undefined) return 0;
+  return typeof stdin === "string" ? Buffer.byteLength(stdin, "utf8") : stdin.byteLength;
+}
+
+function bypassesShareForWindowsStdin(os: GuestOs | undefined, stdin: string | Uint8Array | undefined): boolean {
+  return os === "windows" && stdinByteLength(stdin) > 0;
+}
 
 /** A connection that commands to one box share. */
 interface Shared {
@@ -563,11 +575,15 @@ export class Ssh {
   /** Runs `task` with a place on the box's shared connection, when there is one. */
   async #leased<T>(
     access: SshAccess,
-    options: { timeoutMs?: number; signal?: AbortSignal },
+    options: { timeoutMs?: number; signal?: AbortSignal; directOnly?: boolean },
     task: (share: readonly string[], direct: boolean) => Promise<T>,
     failed: (result: T) => boolean,
   ): Promise<T> {
-    const lease = await this.#lease(access, options.timeoutMs, options.signal);
+    const lease = options.directOnly ? null : await this.#lease(access, options.timeoutMs, options.signal);
+    if (options.signal?.aborted) {
+      lease?.done(false);
+      options.signal.throwIfAborted();
+    }
     if (!lease) this.#throwIfLoginBackedOff(access);
     try {
       const result = await task(lease?.args ?? [], lease === null);
@@ -665,7 +681,7 @@ export class Ssh {
     if (typeof command !== "string") return command;
     return this.#leased(
       access,
-      options,
+      { ...options, directOnly: bypassesShareForWindowsStdin(os, options.stdin) },
       async (share, direct) => {
         let remoteRan = false;
         const result = await this.#line(access, os, share, () => {
@@ -690,7 +706,7 @@ export class Ssh {
     }
     return this.#leased(
       access,
-      options,
+      { ...options, directOnly: bypassesShareForWindowsStdin(os, options.stdin) },
       async (share, direct) => {
         let stderrSample = "";
         let remoteRan = false;
@@ -719,25 +735,51 @@ export class Ssh {
   /**
    * The command that runs a PowerShell script. One too long for Windows'
    * command line is first written to a file in the box, over stdin; when
-   * that fails, its result stands for the script's.
+   * that fails with exit 255, its result stands for the script's; otherwise
+   * it throws an SshError stating that the command did not run.
    */
   async #powershell(access: SshAccess, script: string, options: { timeoutMs?: number; signal?: AbortSignal }): Promise<string | RunResult> {
     const command = powershellCommand(script);
     if (command.length <= COMMAND_LIMIT) return command;
+    const detach = !script.startsWith(NO_DETACH);
     const name = stagedName();
-    const staging = { stdin: Buffer.from(scriptText(script), "utf8"), timeoutMs: options.timeoutMs, signal: options.signal };
-    const staged = await this.#leased(access, staging, (share) => this.#line(access, "windows", share).run(stageCommand(name), staging), lost);
-    return staged.exitCode === 0 ? stagedCommand(name) : staged;
+    const payload = Buffer.from(scriptText(script), "utf8");
+    const stageLimitMs = this.#options.stageTimeoutMs ?? STAGE_TIMEOUT_MS;
+    const timeoutMs = options.timeoutMs === undefined ? stageLimitMs : Math.min(options.timeoutMs, stageLimitMs);
+    const stallMs = Math.min(STAGE_STALL_MS, Math.max(1_000, Math.floor(timeoutMs / 2)));
+    const staging = { stdin: payload, keepStdinOpen: payload.length > 0, timeoutMs, signal: options.signal };
+    const staged = await this.#leased(
+      access,
+      staging,
+      (share) => this.#line(access, "windows", share).run(stageCommand(name, payload.length, stallMs), staging),
+      (result) => result.exitCode !== 0 || result.timedOut,
+    );
+    if (staged.exitCode === 0) return stagedCommand(name, detach);
+    if (staged.exitCode === 255) return staged;
+    if (staged.timedOut) {
+      throw new SshError(`The command did not run: sending its text to the box timed out after ${Math.max(1, Math.round(timeoutMs / 1000))} s.`, {
+        kind: "timed_out",
+        exitCode: staged.exitCode,
+        stderr: staged.stderr,
+      });
+    }
+    const detail = staged.stderr.trim().replace(STAGING_PREFIX, "").split("\n").slice(-3).join(" ").slice(0, 400);
+    const reason = detail || `staging exited with ${staged.exitCode}.`;
+    throw new SshError(`The command did not run: ${reason}`, {
+      kind: "exit",
+      exitCode: staged.exitCode,
+      stderr: staged.stderr,
+    });
   }
 
   /** Writes `data` to `path` in the box, creating parent directories. On Windows, `mode` does not apply. */
   async writeFile(access: SshAccess, path: string, data: Uint8Array, options: { mode?: string; timeoutMs?: number; signal?: AbortSignal } = {}, os?: GuestOs): Promise<void> {
-    const script = os === "windows" ? await this.#fileScript(access, writeFileScript(path), `write ${path}`, options) : undefined;
+    const script = os === "windows" ? await this.#fileScript(access, writeFileScript(path, data.byteLength), `write ${path}`, options) : undefined;
     return this.#leased(
       access,
       options,
       async (share, direct) => {
-        await this.#line(access, os, share).writeFile(path, data, { ...options, script });
+        await this.#line(access, os, share).writeFile(path, data, { ...options, script, keepStdinOpen: os === "windows" && data.byteLength > 0 });
         if (direct) this.#recordDirectResult(access, 0, "");
       },
       () => false,
@@ -765,9 +807,20 @@ export class Ssh {
 
   async writeFileSummed(access: SshAccess, path: string, data: Uint8Array, options: { timeoutMs?: number; signal?: AbortSignal } = {}, os?: GuestOs): Promise<FileSize | null> {
     if (os !== "windows") return null;
-    const script = await this.#fileScript(access, writeFileSummedScript(path), `write ${path}`, options);
-    const result = await this.#leased(access, options, (share) => this.#line(access, os, share).run(script, { stdin: data, timeoutMs: options.timeoutMs ?? 120_000, signal: options.signal }), () => false);
-    if (result.exitCode !== 0) throw new SshError(failure(`write ${path}`, result));
+    const script = await this.#fileScript(access, writeFileSummedScript(path, data.byteLength), `write ${path}`, options);
+    const result = await this.#leased(
+      access,
+      options,
+      (share) => this.#line(access, os, share).run(script, { stdin: data, keepStdinOpen: data.byteLength > 0, timeoutMs: options.timeoutMs ?? 120_000, signal: options.signal }),
+      lost,
+    );
+    if (result.exitCode !== 0) {
+      throw new SshError(failure(`write ${path}`, result), {
+        kind: result.timedOut ? "timed_out" : "exit",
+        exitCode: result.exitCode,
+        stderr: result.stderr,
+      });
+    }
     const sum = /([0-9a-f]{64}) (\d+)\s*$/.exec(result.stdout);
     if (!sum) throw new SshError(`Could not write ${path}: the box gave no size and SHA-256 for what it wrote.`);
     return { sha256: sum[1]!, bytes: Number(sum[2]) };

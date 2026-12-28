@@ -7,7 +7,7 @@ import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { boxFileSum, BOX_FILE_SUM_TIMEOUT_MS } from "../src/core/copy.ts";
-import { readFileScript, readFileSummedScript, scriptText, splitSummedRead, writeFileScript, writeFileSummedScript } from "../src/transports/powershell.ts";
+import { readFileScript, readFileSummedScript, scriptText, splitSummedRead, stageCommand, stagedCommand, writeFileScript, writeFileSummedScript, writePartScript } from "../src/transports/powershell.ts";
 import { CommandLine, EndMark, READ_STALL_MS, READ_TIMEOUT_MS, endMarked } from "../src/transports/process.ts";
 import { waitUntilAnswers } from "../src/transports/ready.ts";
 import { openRoute } from "../src/transports/route.ts";
@@ -255,11 +255,13 @@ test("a command spawned on a Windows box runs in PowerShell, with its stdin and 
 
 /** A sh stand-in for PowerShell that writes and reads files as BB Box's Windows file copies do, and runs any other script with sh. */
 const FILES = String.raw`p=$(printf '%s' "$1" | sed -n "1s/^try{\$p=\$ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath('\(.*\)');if(\[IO.Directory\].*/\1/p" | sed "s/''/'/g")
+bytes=$(printf '%s' "$1" | sed -n 's/.*\$rem=\([0-9][0-9]*\);.*/\1/p')
+read_in() { if [ -n "$bytes" ]; then head -c "$bytes"; elif printf '%s' "$1" | grep -q 'WriteAllBytes(\$p,\[byte\[\]\]@())'; then :; else cat; fi; }
 sum() { printf '%s %s' "$(sha256sum < "$p" | cut -d' ' -f1)" "$(wc -c < "$p" | tr -d ' ')"; }
 case "$1" in
-  *OpenStandardInput*Get-FileHash*) mkdir -p "$(dirname "$p")" && cat > "$p" && sum ;;
+  *OpenStandardInput*Get-FileHash*|*WriteAllBytes*Get-FileHash*) mkdir -p "$(dirname "$p")" && read_in "$1" > "$p" && sum ;;
   *OpenStandardOutput*Get-FileHash*) cat -- "$p" && printf '\n' && sum ;;
-  *OpenStandardInput*) mkdir -p "$(dirname "$p")" && cat > "$p" ;;
+  *OpenStandardInput*|*WriteAllBytes*) mkdir -p "$(dirname "$p")" && read_in "$1" > "$p" ;;
   *OpenStandardOutput*) cat -- "$p" ;;
   *) exec sh -c "$1" ;;
 esac
@@ -276,8 +278,8 @@ test("a Windows box's file copies run in PowerShell, with the file's bytes as th
   const script = (command: string) => Buffer.from(/FromBase64String\('([^']+)'\)/.exec(command)![1]!, "base64").toString("utf8");
   const [written] = log();
   assert.doesNotMatch(written!.command, /chmod|["`]/, "PowerShell writes the file, and the mode does not apply");
-  assert.equal(script(written!.command), scriptText(writeFileScript("dir with space/it's.bin")));
-  assert.match(writeFileScript("it's"), /FromPSPath\('it''s'\)/, "a quote in the path is doubled");
+  assert.equal(script(written!.command), scriptText(writeFileScript("dir with space/it's.bin", data.length)));
+  assert.match(writeFileScript("it's", 1), /FromPSPath\('it''s'\)/, "a quote in the path is doubled");
 
   assert.deepEqual(await box.readFile("dir with space/it's.bin", { maxBytes: 512 }), Buffer.from(data));
   assert.equal(script(log()[1]!.command), scriptText(readFileScript("dir with space/it's.bin")));
@@ -305,7 +307,7 @@ test("a Windows box's copy gives the file's size and SHA-256 from the same Power
   assert.deepEqual(readFileSync(join(home("192.0.2.37"), "in dir", "it's.bin")), Buffer.from(data));
   const script = (command: string) => Buffer.from(/FromBase64String\('([^']+)'\)/.exec(command)![1]!, "base64").toString("utf8");
   assert.equal(log().length, 1, "one command writes and hashes");
-  assert.equal(script(log()[0]!.command), scriptText(writeFileSummedScript("in dir/it's.bin")));
+  assert.equal(script(log()[0]!.command), scriptText(writeFileSummedScript("in dir/it's.bin", data.length)));
 
   const read = await box.readFileSummed("in dir/it's.bin", { maxBytes: 700 });
   assert.deepEqual(Buffer.from(read!.data), Buffer.from(data));
@@ -1553,4 +1555,157 @@ test("boxFileSum accepts a parsed sum on exit 0 even when timedOut is set, repor
   const parsedOk = await boxFileSum(fakeTransport({ exitCode: 0, stdout: `${hash} 10\n`, stderr: "", timedOut: false }), "linux", "/tmp/c");
   assert.deepEqual(parsedOk, { sha256: hash, bytes: 10 });
   assert.deepEqual(timeouts, [45_000, 45_000, BOX_FILE_SUM_TIMEOUT_MS]);
+});
+
+test("Windows staging and file-write scripts read an exact byte count with a per-read progress stall timeout and write empty files without reading stdin", () => {
+  for (const script of [
+    stageCommand("bb-box-1.ps1", 1234, 30_000),
+    writeFileScript("a.bin", 1234, 45_000),
+    writeFileSummedScript("a.bin", 1234, 45_000),
+  ]) {
+    assert.match(script, /\$rem=1234;/);
+    assert.match(script, /\$in\.ReadAsync\(\$buf,0,\[Math\]::Min\(\$buf\.Length,\$rem\)\)/);
+    assert.match(script, /\$rt\.Wait\((?:30000|45000)\)/);
+    assert.match(script, /Remove-Item -LiteralPath \$p -Force -ErrorAction Ignore/);
+    assert.match(script, /\[Environment\]::Exit\(1\)/);
+  }
+  for (const emptyScript of [
+    stageCommand("bb-box-0.ps1", 0),
+    writeFileScript("empty.bin", 0),
+    writeFileSummedScript("empty.bin", 0),
+  ]) {
+    assert.ok(!emptyScript.includes("OpenStandardInput"));
+    assert.match(emptyScript, /\[IO\.File\]::WriteAllBytes/);
+  }
+  const partScript = writePartScript("stream.bin");
+  assert.match(partScript, /\[Console\]::OpenStandardInput\(\)\.CopyTo\(\$f\)/);
+  assert.doesNotMatch(partScript, /ReadAsync/);
+  assert.doesNotMatch(stagedCommand("bb-box-1.ps1", false), /function Start-Detached/);
+  assert.match(stagedCommand("bb-box-1.ps1", true), /function Start-Detached/);
+});
+
+test("Windows staging and file writes hold stdin open until exit on the shared connection, while non-empty user stdin dials directly", async () => {
+  const { ssh, log, dir, windows, powershell } = fakeSsh({ share: true });
+  const host = "192.0.2.80";
+  windows(host);
+  const stdinStateFile = join(dir, "stdin-open-check");
+  const checkOpenScript = `#!/bin/sh
+exec node -e '
+const fs = require("node:fs");
+const outPath = "tmp/" + process.argv[1];
+const want = Number(process.argv[2]);
+const statePath = process.argv[3];
+const chunks = [];
+let got = 0;
+let done = false;
+process.stdin.on("data", (chunk) => {
+  chunks.push(chunk);
+  got += chunk.length;
+  if (got >= want && !done) {
+    done = true;
+    fs.writeFileSync(outPath, Buffer.concat(chunks).subarray(0, want));
+    setTimeout(() => {
+      fs.writeFileSync(statePath, "open");
+      process.exit(0);
+    }, 150);
+  }
+});
+process.stdin.on("end", () => {
+  fs.writeFileSync(statePath, "eof");
+  process.exit(0);
+});
+' "$1" "$2" '${stdinStateFile}'
+`;
+  mkdirSync(join(dir, "stage-override"), { recursive: true });
+  const overridePath = join(dir, "stage-override", host);
+  writeFileSync(overridePath, checkOpenScript, { mode: 0o755 });
+  const target = at(host);
+  await ssh.answers(target, undefined, "windows");
+  const longScript = `: ${"x".repeat(40_000)}\necho staged-ok`;
+  const ranWithOpenCheck = await ssh.run(target, longScript, { timeoutMs: 5_000 }, "windows");
+  assert.equal(ranWithOpenCheck.exitCode, 0);
+  assert.equal(ranWithOpenCheck.stdout, "staged-ok\n");
+  assert.equal(readFileSync(stdinStateFile, "utf8"), "open");
+  rmSync(overridePath);
+
+  const ranStaged = await ssh.run(target, longScript, { timeoutMs: 10_000 }, "windows");
+  assert.equal(ranStaged.exitCode, 0);
+  assert.equal(ranStaged.stdout, "staged-ok\n");
+
+  const entriesAfterStaged = log().filter((entry) => !entry.control);
+  const stageEntry = entriesAfterStaged.at(-2)!;
+  const runEntry = entriesAfterStaged.at(-1)!;
+  assert.ok(stageEntry.args.some((arg) => arg.startsWith("ControlPath=")));
+  assert.ok(runEntry.args.some((arg) => arg.startsWith("ControlPath=")));
+
+  const beforeEmptyStdin = log().filter((entry) => !entry.control).length;
+  const emptyStdin = await ssh.run(target, "echo no-stdin", { stdin: Buffer.alloc(0) }, "windows");
+  assert.equal(emptyStdin.exitCode, 0);
+  const emptyEntry = log().filter((entry) => !entry.control)[beforeEmptyStdin]!;
+  assert.ok(emptyEntry.args.some((arg) => arg.startsWith("ControlPath=")));
+
+  const beforeUserStdin = log().filter((entry) => !entry.control).length;
+  const userStdin = await ssh.run(target, "cat", { stdin: Buffer.from("user-bytes") }, "windows");
+  assert.equal(userStdin.exitCode, 0);
+  assert.equal(userStdin.stdout, "user-bytes");
+  const userRunEntry = log().filter((entry) => !entry.control)[beforeUserStdin]!;
+  assert.ok(!userRunEntry.args.some((arg) => arg.startsWith("ControlPath=")));
+
+  const beforeStreamStdin = log().filter((entry) => !entry.control).length;
+  const chunks: string[] = [];
+  const streamed = await ssh.stream(target, "cat", { stdin: Buffer.from("stream-bytes"), onOutput: (chunk) => chunks.push(Buffer.from(chunk).toString()) }, "windows");
+  assert.equal(streamed.exitCode, 0);
+  assert.equal(chunks.join(""), "stream-bytes");
+  const userStreamEntry = log().filter((entry) => !entry.control)[beforeStreamStdin]!;
+  assert.ok(!userStreamEntry.args.some((arg) => arg.startsWith("ControlPath=")));
+
+  powershell(host, FILES);
+  const beforeWrite = log().filter((entry) => !entry.control).length;
+  await ssh.writeFile(target, "shared.bin", Buffer.from("file-bytes"), {}, "windows");
+  await ssh.writeFileSummed(target, "summed.bin", Buffer.from("summed-bytes"), {}, "windows");
+  const writeEntries = log().filter((entry) => !entry.control).slice(beforeWrite);
+  assert.equal(writeEntries.length, 2);
+  assert.ok(writeEntries.every((entry) => entry.args.some((arg) => arg.startsWith("ControlPath="))));
+
+  await ssh.dispose();
+});
+
+test("a failed or timed-out Windows staging reports that the command did not run and retires the shared connection without ending active commands", async () => {
+  const { ssh, log, dir, windows } = fakeSsh({ share: true });
+  const host = "192.0.2.81";
+  windows(host);
+  const target = at(host);
+  await ssh.answers(target, undefined, "windows");
+  const initialControl = log().filter((entry) => !entry.control).at(-1)!.args.find((arg) => arg.startsWith("ControlPath="));
+  assert.ok(initialControl);
+
+  mkdirSync(join(dir, "stage-override"), { recursive: true });
+  const overridePath = join(dir, "stage-override", host);
+  writeFileSync(overridePath, "#!/bin/sh\necho 'bb-box: the command did not run: no input arrived within 30 s.' >&2\nexit 1\n", { mode: 0o755 });
+  const sibling = ssh.run(target, "sleep 0.4; echo sibling-ok", { timeoutMs: 5_000 }, "windows");
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  await assert.rejects(
+    ssh.run(target, `: ${"x".repeat(40_000)}`, { timeoutMs: 5_000 }, "windows"),
+    (error: unknown) => error instanceof SshError && error.message === "The command did not run: no input arrived within 30 s.",
+  );
+  const siblingResult = await sibling;
+  assert.equal(siblingResult.exitCode, 0);
+  assert.equal(siblingResult.stdout, "sibling-ok\n");
+  assert.equal(log().filter((entry) => entry.control === "exit").length, 0);
+
+  const afterFailure = await ssh.run(target, "echo fresh", { timeoutMs: 5_000 }, "windows");
+  assert.equal(afterFailure.exitCode, 0);
+  const nextControl = log().filter((entry) => !entry.control).at(-1)!.args.find((arg) => arg.startsWith("ControlPath="));
+  assert.ok(nextControl && nextControl !== initialControl);
+
+  writeFileSync(overridePath, "#!/bin/sh\nsleep 10\n", { mode: 0o755 });
+  await assert.rejects(
+    ssh.run(target, `: ${"x".repeat(40_000)}`, { timeoutMs: 300 }, "windows"),
+    (error: unknown) => error instanceof SshError && /The command did not run: sending its text to the box timed out after 1 s\./.test(error.message),
+  );
+  const afterTimeout = await ssh.run(target, "echo fresh-2", { timeoutMs: 5_000 }, "windows");
+  assert.equal(afterTimeout.exitCode, 0);
+  const thirdControl = log().filter((entry) => !entry.control).at(-1)!.args.find((arg) => arg.startsWith("ControlPath="));
+  assert.ok(thirdControl && thirdControl !== nextControl);
+  await ssh.dispose();
 });
