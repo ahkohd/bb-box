@@ -578,6 +578,15 @@ export class Ssh {
     return this.#routeGeneration.get(route(access)) ?? 0;
   }
 
+  #throwIfForgotten(access: SshAccess, generation: number): void {
+    if (!this.#disposed && this.#generationOf(access) === generation) return;
+    throw new SshError("The command did not run: the connection that sent it ended.", {
+      kind: "exit",
+      exitCode: null,
+      stderr: "",
+    });
+  }
+
   /** Closes the box's shared connections, retired ones too, as before it stops or goes. */
   async forget(access: SshAccess): Promise<void> {
     const box = route(access);
@@ -735,6 +744,7 @@ export class Ssh {
     const share = os === "windows" ? DIRECT_ONLY_SHARE_ARGS : [];
     try {
       if (signal?.aborted) signal.throwIfAborted();
+      if (staged) this.#throwIfForgotten(access, staged.generation);
       return await openRoute({ type: "command", argv: [this.binary, ...this.args(access, command, share)], ...(onExit ? { onExit } : {}) }, signal);
     } catch (error) {
       if (staged) await this.#removeStaged(access, staged);
@@ -750,6 +760,7 @@ export class Ssh {
     let result: RunResult;
     try {
       if (options.signal?.aborted) options.signal.throwIfAborted();
+      if (prepared.staged) this.#throwIfForgotten(access, prepared.staged.generation);
       result = await this.#leased(
         access,
         { ...options, directOnly: !exact && bypassesShareForWindowsStdin(os, options.stdin) },
@@ -789,6 +800,7 @@ export class Ssh {
     let result: { exitCode: number | null; timedOut: boolean };
     try {
       if (options.signal?.aborted) options.signal.throwIfAborted();
+      if (prepared.staged) this.#throwIfForgotten(access, prepared.staged.generation);
       result = await this.#leased(
         access,
         { ...options, directOnly: !exact && bypassesShareForWindowsStdin(os, options.stdin) },
@@ -938,7 +950,10 @@ export class Ssh {
         stderr: staged.stderr,
       });
     }
-    if (staged.exitCode === 0) return { command: stagedCommand(name, detach), staged: stagedRef };
+    if (staged.exitCode === 0) {
+      this.#throwIfForgotten(access, generation);
+      return { command: stagedCommand(name, detach), staged: stagedRef };
+    }
     if (staged.exitCode === null) await this.#removeStaged(access, stagedRef);
     const detail = staged.stderr.trim().replace(STAGING_PREFIX, "").split("\n").slice(-3).join(" ").slice(0, 400);
     const reason =
@@ -955,6 +970,7 @@ export class Ssh {
   async writeFile(access: SshAccess, path: string, data: Uint8Array, options: { mode?: string; timeoutMs?: number; signal?: AbortSignal } = {}, os?: GuestOs): Promise<void> {
     const prepared = os === "windows" ? await this.#fileScript(access, writeFileScript(path, data.byteLength), `write ${path}`, options) : undefined;
     try {
+      if (prepared?.staged) this.#throwIfForgotten(access, prepared.staged.generation);
       return await this.#leased(
         access,
         options,
@@ -974,6 +990,7 @@ export class Ssh {
   async readFile(access: SshAccess, path: string, options: { maxBytes: number; timeoutMs?: number; signal?: AbortSignal }, os?: GuestOs): Promise<Buffer> {
     const prepared = os === "windows" ? await this.#fileScript(access, readFileScript(path), `read ${path}`, options) : undefined;
     try {
+      if (prepared?.staged) this.#throwIfForgotten(access, prepared.staged.generation);
       return await this.#leased(
         access,
         options,
@@ -999,6 +1016,7 @@ export class Ssh {
     const prepared = await this.#fileScript(access, writeFileSummedScript(path, data.byteLength), `write ${path}`, options);
     let result: RunResult;
     try {
+      if (prepared.staged) this.#throwIfForgotten(access, prepared.staged.generation);
       result = await this.#leased(
         access,
         options,
@@ -1026,6 +1044,7 @@ export class Ssh {
     if (os !== "windows") return null;
     const prepared = await this.#fileScript(access, readFileSummedScript(path), `read ${path}`, options);
     try {
+      if (prepared.staged) this.#throwIfForgotten(access, prepared.staged.generation);
       return await this.#leased(
         access,
         options,

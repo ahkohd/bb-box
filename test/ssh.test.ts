@@ -2130,6 +2130,70 @@ test("a staged command ending after ssh.forget does not reopen SSH or leave a co
   }
 });
 
+test("a late direct staging that succeeds after ssh.forget does not open a master or run the second step", async () => {
+  const { ssh, log, dir, windows } = fakeSsh({ share: true });
+  const host = "192.0.2.87";
+  windows(host);
+  const target = at(host);
+  await ssh.answers(target, undefined, "windows");
+
+  const holdFlag = join(dir, "hold-eight");
+  const eightRuns = Array.from({ length: 8 }, () =>
+    ssh.run(target, `while [ ! -f '${holdFlag}' ]; do sleep 0.02; done`, { timeoutMs: 10_000 }, "windows"),
+  );
+  const deadline1 = Date.now() + 5_000;
+  while (
+    log().filter((entry) => !entry.control && entry.args.some((arg) => arg.startsWith("ControlPath="))).length < 9 &&
+    Date.now() < deadline1
+  ) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.ok(log().filter((entry) => !entry.control && entry.args.some((arg) => arg.startsWith("ControlPath="))).length >= 9);
+
+  const stageReady = join(dir, "stage-ready");
+  const stageRelease = join(dir, "stage-release");
+  mkdirSync(join(dir, "stage-override"), { recursive: true });
+  writeFileSync(
+    join(dir, "stage-override", host),
+    `#!/bin/sh\nhead -c "$2" > "tmp/$1"\n: > '${stageReady}'\nwhile [ ! -f '${stageRelease}' ]; do sleep 0.02; done\nexit 0\n`,
+    { mode: 0o755 },
+  );
+
+  const ninthScript = `: ${"x".repeat(40_000)}\ntouch ran`;
+  const ninth = ssh.run(target, ninthScript, { timeoutMs: 10_000 }, "windows");
+  const deadline2 = Date.now() + 5_000;
+  while (!existsSync(stageReady) && Date.now() < deadline2) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.equal(existsSync(stageReady), true);
+  const stageEntry = log().filter((entry) => !entry.control).at(-1)!;
+  assert.equal(stageEntry.args.some((arg) => arg.startsWith("ControlPath=")), false);
+
+  await ssh.forget(target);
+  const sharedDir = join(dir, "shared");
+  assert.deepEqual(readdirSync(sharedDir), []);
+  const afterForgetOffset = log().length;
+
+  writeFileSync(stageRelease, "");
+  await assert.rejects(
+    ninth,
+    (error: unknown) => error instanceof SshError && error.message === "The command did not run: the connection that sent it ended.",
+  );
+  writeFileSync(holdFlag, "");
+  await Promise.allSettled(eightRuns);
+  await new Promise((resolve) => setTimeout(resolve, 200));
+
+  assert.deepEqual(log().slice(afterForgetOffset), []);
+  assert.equal(existsSync(join(dir, "home", host, "ran")), false);
+  assert.deepEqual(readdirSync(sharedDir), []);
+
+  rmSync(join(dir, "stage-override", host));
+  const afterRestart = await ssh.run(target, `: ${"x".repeat(40_000)}\necho restarted-ok`, { timeoutMs: 5_000 }, "windows");
+  assert.equal(afterRestart.exitCode, 0);
+  assert.equal(afterRestart.stdout, "restarted-ok\n");
+  await ssh.dispose();
+});
+
 test("a staged command whose final flush or close fails deletes the partial file and exits non-zero before pruning", async (t) => {
   const pwsh = spawnSync("pwsh", ["-NoProfile", "-Command", "exit 0"], { encoding: "utf8" });
   if (pwsh.error || pwsh.status !== 0) return t.skip("pwsh is not installed");
