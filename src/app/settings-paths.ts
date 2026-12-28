@@ -1,12 +1,13 @@
 import { pathProblem, type BoxFileSetting } from "../core/box-files.ts";
-import { SNAPSHOT_DEFAULTS, ceilingOf, snapshotConfig, type BackendConfig, type ConfigDocument, type HostConfig, type ImageBake, type ImageConfig, type Problem } from "../core/document.ts";
+import { SNAPSHOT_DEFAULTS, ceilingOf, snapshotConfig, type BackendConfig, type ConfigDocument, type HostConfig, type ImageBake, type ImageConfig, type Problem, type VariablesChoice } from "../core/document.ts";
 import { withImage } from "../core/project-images.ts";
 import { isGpuPart } from "../core/gpu.ts";
 import type { TailnetSetting } from "../core/tailnet-settings.ts";
 import type { FieldValue } from "../backends/types.ts";
 import type { Preset } from "../core/sizes.ts";
 import type { ConfigState, FieldView } from "../plugin/configuration.ts";
-import { effectiveKind, isSecretField, isSecretState, kindChanges, mib, PRESET_LABELS, PRESET_NAMES, withBackend, withCeiling, withGeneral, withKind, withMonitor, withProjectVariables, withSnapshots, withoutBackend, type KindSizes } from "./config.ts";
+import { parseChoice, parseVariables } from "../core/variables.ts";
+import { effectiveKind, isSecretField, isSecretState, kindChanges, mib, PRESET_LABELS, PRESET_NAMES, withBackend, withCeiling, withGeneral, withKind, withMonitor, withSnapshots, withVariablesChoice, withoutBackend, type KindSizes } from "./config.ts";
 
 export type Path = string;
 export type PlainValue = string | number | boolean | null;
@@ -218,42 +219,46 @@ export function backendAt(path: Path): BackendAt | null {
   return null;
 }
 
-export type VariablesAt = { readonly at: "names" | "git"; readonly projectId: string };
-
-export const VARIABLES_PATH: Path = "variables";
-
-export function variablesNamesPath(projectId: string): Path {
-  return `variables/${encodeURIComponent(projectId)}/names`;
+export interface VariablesAt {
+  readonly projectId: string | null;
 }
 
-export function variablesGitPath(projectId: string): Path {
-  return `variables/${encodeURIComponent(projectId)}/git`;
-}
+const EVERY_BOX_VARIABLES_PATH: Path = "variables/every-box";
+const PROJECT_VARIABLES_PREFIX = "variables/project/";
+export const UNREADABLE_CHOICE = "unreadable";
 
-export function variablesNamesText(names: readonly string[]): string {
-  return [...new Set(names)].sort().join(",");
-}
-
-export function variablesNamesIn(text: string): string[] {
-  return [...new Set(text.split(",").map((each) => each.trim()).filter((each) => each.length))].sort();
+export function variablesPath(projectId: string | null): Path {
+  return projectId === null ? EVERY_BOX_VARIABLES_PATH : `${PROJECT_VARIABLES_PREFIX}${encodeURIComponent(projectId)}`;
 }
 
 export function variablesAt(path: Path): VariablesAt | null {
-  const [section, encoded, field, ...rest] = path.split("/");
-  if (section !== "variables" || !encoded || rest.length) return null;
-  if (field !== "names" && field !== "git") return null;
+  if (path === EVERY_BOX_VARIABLES_PATH) return { projectId: null };
+  if (!path.startsWith(PROJECT_VARIABLES_PREFIX)) return null;
+  const encoded = path.slice(PROJECT_VARIABLES_PREFIX.length);
+  if (!encoded || encoded.includes("/")) return null;
   try {
-    return { at: field, projectId: decodeURIComponent(encoded) };
+    return { projectId: decodeURIComponent(encoded) };
   } catch {
     return null;
   }
 }
 
-function storedAtVariables(document: ConfigDocument, at: VariablesAt): Stored {
-  const entry = document.variables?.[at.projectId];
-  return at.at === "names"
-    ? { kind: "value", value: variablesNamesText(entry?.names ?? []) }
-    : { kind: "value", value: entry?.git !== false };
+export function choiceText(choice: VariablesChoice | undefined): string {
+  return choice ? JSON.stringify(choice) : "";
+}
+
+export function choiceOfText(text: string): VariablesChoice | undefined {
+  if (!text || text === UNREADABLE_CHOICE) return undefined;
+  return parseChoice(JSON.parse(text)) ?? undefined;
+}
+
+function storedChoiceText(document: ConfigDocument, projectId: string | null): string {
+  const read = parseVariables(document.variables);
+  if (projectId === null) return read.everyBox ? choiceText(read.everyBox) : UNREADABLE_CHOICE;
+  if (!read.projects) return UNREADABLE_CHOICE;
+  if (!read.projects.has(projectId)) return "";
+  const own = read.projects.get(projectId);
+  return own ? choiceText(own) : UNREADABLE_CHOICE;
 }
 
 function withVariablesEdits(state: ConfigState, input: ConfigDocument, edits: readonly PathEdit[]): Built {
@@ -261,25 +266,9 @@ function withVariablesEdits(state: ConfigState, input: ConfigDocument, edits: re
   let needed = false;
   for (const edit of edits) {
     const at = variablesAt(edit.path);
-    if (!at || edit.value.kind !== "plain") continue;
-    if (at.at === "names" && typeof edit.value.value === "string") {
-      document = withProjectVariables(document, at.projectId, { names: variablesNamesIn(edit.value.value) });
-      if (isChange(state, edit) || state.document.variables === undefined) needed = true;
-    } else if (at.at === "git" && typeof edit.value.value === "boolean") {
-      document = withProjectVariables(document, at.projectId, { git: edit.value.value });
-      if (isChange(state, edit) || state.document.variables === undefined) needed = true;
-    }
-  }
-  for (const edit of edits) {
-    if (edit.path !== VARIABLES_PATH) continue;
-    if (edit.value.kind === "removed" || (edit.value.kind === "plain" && edit.value.value === false)) {
-      const { variables: _, ...rest } = document;
-      document = rest;
-      if (state.document.variables !== undefined) needed = true;
-    } else if (edit.value.kind === "plain" && edit.value.value === true) {
-      document = { ...document, variables: document.variables ?? {} };
-      if (state.document.variables === undefined) needed = true;
-    }
+    if (!at || edit.value.kind !== "plain" || typeof edit.value.value !== "string") continue;
+    document = withVariablesChoice(document, at.projectId, choiceOfText(edit.value.value));
+    if (isChange(state, edit)) needed = true;
   }
   return { document, sentAs: {}, needed };
 }
@@ -734,8 +723,7 @@ export function storedAt(state: ConfigState, path: Path, value?: EditValue): Sto
   const image = imageAt(path);
   if (image) return storedAtImage(state.document, image);
   const variable = variablesAt(path);
-  if (variable) return storedAtVariables(state.document, variable);
-  if (path === VARIABLES_PATH) return { kind: "value", value: state.document.variables !== undefined };
+  if (variable) return { kind: "value", value: storedChoiceText(state.document, variable.projectId) };
   if (path === BACKEND_ORDER_PATH) return storedOrder(state.document);
   const kind = kindAt(path);
   if (kind) return storedAtKind(state, kind);
@@ -1026,8 +1014,9 @@ export function problemPath(serverPath: string, sentAs: Readonly<Record<string, 
   if (ceiling) return ceilingPath(ceiling[1]!);
   const snapshot = /^general\.snapshots\.([A-Za-z]+)$/.exec(serverPath);
   if (snapshot && isSnapshotKey(snapshot[1]!)) return snapshotPath(snapshot[1]);
-  const variable = /^variables\.([^.]+)\.(names|git)$/.exec(serverPath);
-  if (variable) return variable[2] === "names" ? variablesNamesPath(variable[1]!) : variablesGitPath(variable[1]!);
+  if (/^variables\.everyBox(\..+)?$/.test(serverPath)) return variablesPath(null);
+  const projectVariables = /^variables\.projects\.(.+?)(\.(pass|except|names))?$/.exec(serverPath);
+  if (projectVariables) return variablesPath(projectVariables[1]!);
   const setting = /^(general|monitor)\.([A-Za-z]+)$/.exec(serverPath);
   if (setting) return `${setting[1]}/${setting[2]}`;
   const kind = /^kinds\.([^.]+)$/.exec(serverPath);
@@ -1216,8 +1205,7 @@ export function labelOf(path: Path, value?: EditValue, state?: ConfigState): str
   const image = imageLabelOf(path);
   if (image) return image;
   const variable = variablesAt(path);
-  if (variable) return variable.at === "git" ? "Git access" : "Variables";
-  if (path === VARIABLES_PATH) return "Variables setting";
+  if (variable) return variable.projectId === null ? "Variables for every box" : `Variables for project ${variable.projectId}`;
   if (value?.kind === "new-file") return `the content of ~/${value.path.trim() || "the new file"}`;
   const file = fileOfPath(path);
   if (file !== null) return `the content of ~/${file}`;

@@ -14,7 +14,7 @@ import { GENERAL_SECRETS, MAX_BOX_FILES, MAX_BOX_FILE_BYTES, contentKey, pathPro
 import { PRESETS, belowLeast, describeSize, fits, kindSizes, type KindSizesChange, type Preset, type SizeChange, type SizeChanges } from "./sizes.ts";
 import { PRODUCT } from "../brand.ts";
 import { KEPT_NOT_USED, keyPath, ordinal, unknownKey, unnamedValue, type ProblemAt, type UnnamedProblem } from "./problems.ts";
-import { MAX_VARIABLE_NAMES, MAX_VARIABLE_PROJECTS, VARIABLE_NAME } from "./variables.ts";
+import { MAX_VARIABLE_NAMES, MAX_VARIABLE_PROJECTS, VARIABLE_NAME, listedNames, parseChoice } from "./variables.ts";
 
 export const SCHEMA = 1;
 
@@ -312,12 +312,33 @@ export interface MonitorSettings {
   readonly boxHistory?: boolean;
 }
 
-/** Variables passed to commands in a project's boxes. */
-export interface ProjectVariablesConfig {
-  /** Variable names from BB that commands in this project's boxes get, beside Git access. */
-  readonly names?: readonly string[];
-  /** Whether commands in this project's boxes get GH_TOKEN and the four GIT_* identity names by default. True when left out. */
-  readonly git?: boolean;
+/** Every variable BB has but the named ones. One added in BB later passes. */
+export interface EveryVariableChoice {
+  readonly pass: "all";
+  /** Names that do not pass. */
+  readonly except?: readonly string[];
+}
+
+/** The named variables alone. One added in BB later does not pass. */
+export interface ListedVariableChoice {
+  readonly pass: "only";
+  /** Names that pass. An empty list passes nothing. */
+  readonly names: readonly string[];
+}
+
+/** None of BB's variables, the Git names included. */
+export interface NoVariableChoice {
+  readonly pass: "none";
+}
+
+export type VariablesChoice = EveryVariableChoice | ListedVariableChoice | NoVariableChoice;
+
+/** Which of BB's variables commands in boxes get. */
+export interface VariablesConfig {
+  /** For every box, spares and boxes with no project included. Every variable when left out. */
+  readonly everyBox?: VariablesChoice;
+  /** By BB project ID. A project's choice replaces the one for every box. */
+  readonly projects?: Readonly<Record<string, VariablesChoice>>;
 }
 
 export interface ConfigDocument {
@@ -335,8 +356,8 @@ export interface ConfigDocument {
   readonly images?: Readonly<Record<string, ImageConfig>>;
   /** The Monitor (066): machine status in BB's sidebar footer, and background monitoring of BB's server. */
   readonly monitor?: MonitorSettings;
-  /** Variables passed to commands in each project's boxes, by BB project ID (155). */
-  readonly variables?: Readonly<Record<string, ProjectVariablesConfig>>;
+  /** Which of BB's variables commands in boxes get (158). */
+  readonly variables?: VariablesConfig;
 }
 
 /** Secret values by backend ID and field. Never leaves bb-box. */
@@ -526,7 +547,9 @@ export type SecretChanges = Readonly<Record<string, Readonly<Record<string, stri
  */
 const MONITOR_SETTINGS = "There are enabled, refreshIntervalSeconds, backgroundMonitoring, pressureNotifications and boxHistory.";
 const TOP_LEVEL_SETTINGS = "It has backends, kinds, general, images, monitor and variables.";
-const VARIABLES_ENTRY_SETTINGS = "A project's variables entry has names and git.";
+const VARIABLES_PART_SETTINGS = "It has everyBox and projects.";
+const CHOICE_RULE = 'A choice is pass "all" with an optional except list, pass "only" with a names list, or pass "none".';
+const NAME_RULE = "Each variable name starts with a letter or underscore, followed by letters, digits and underscores.";
 const VARIABLE_PROJECT_ID = /^[A-Za-z0-9._:-]+$/;
 const GENERAL_SETTINGS = "There are boxesPerThread, enrol, defaultKind, files, video, nightlyImages, identityResetBackends, testDevice, wholeCards, encoderLedger, iosEncoder, tailnet and snapshots.";
 const IMAGE_SETTINGS = "It has kinds, script, check, bake, projects, source and updated.";
@@ -557,69 +580,57 @@ function readMonitor(input: unknown, problem: ProblemAt): MonitorSettings | null
   return Object.keys(monitor).length ? (monitor as MonitorSettings) : null;
 }
 
-function readVariables(input: unknown, problem: ProblemAt): Readonly<Record<string, ProjectVariablesConfig>> | undefined {
-  if (input === undefined) return undefined;
-  if (!isRecord(input)) {
-    problem("variables", "variables must be an object with an entry per BB project, by its ID.");
+function readChoice(path: string, unnamedPath: string, value: unknown, problem: ProblemAt): VariablesChoice | undefined {
+  const refuse = (at: string, unnamedAt: string, rule: string) => problem(at, rule, unnamedValue(unnamedAt, rule));
+  const choice = parseChoice(value);
+  if (!choice) {
+    const listKey = isRecord(value) && value.pass === "only" ? "names" : isRecord(value) && value.pass === "all" ? "except" : null;
+    const list = listKey && isRecord(value) ? value[listKey] : undefined;
+    const badName = Array.isArray(list) && !list.every((item) => typeof item === "string" && VARIABLE_NAME.test(item));
+    if (listKey && badName) refuse(`${path}.${listKey}`, `${unnamedPath}.${listKey}`, NAME_RULE);
+    else refuse(path, unnamedPath, CHOICE_RULE);
     return undefined;
   }
-  const entries = Object.entries(input);
-  const projectKeys = Object.keys(input);
-  if (entries.length > MAX_VARIABLE_PROJECTS) {
-    problem("variables", `Give variables for at most ${MAX_VARIABLE_PROJECTS} projects.`);
+  if (listedNames(choice).length > MAX_VARIABLE_NAMES) {
+    const listKey = choice.pass === "only" ? "names" : "except";
+    refuse(`${path}.${listKey}`, `${unnamedPath}.${listKey}`, `Give at most ${MAX_VARIABLE_NAMES} variable names in a choice.`);
   }
-  const variables: Record<string, ProjectVariablesConfig> = {};
-  for (const [projectId, value] of entries.slice(0, MAX_VARIABLE_PROJECTS)) {
-    const unnamedProjectPath = keyPath("variables", projectKeys, projectId);
-    if (!projectId || projectId.trim() !== projectId || projectId.length > 200 || !VARIABLE_PROJECT_ID.test(projectId)) {
-      problem(`variables.${projectId}`, "A variables key must be a BB project ID.", unknownKey("variables", projectKeys, projectId, "Each key is a BB project ID."));
-      continue;
-    }
-    if (!isRecord(value)) {
-      problem(`variables.${projectId}`, "A project's variables entry must be an object with names and git.", unnamedValue(unnamedProjectPath, "A project's variables entry must be an object with names and git."));
-      continue;
-    }
-    const entryKeys = Object.keys(value);
-    for (const key of entryKeys) {
-      if (key !== "names" && key !== "git") {
-        problem(`variables.${projectId}.${key}`, `A project's variables entry has no "${key}". ${VARIABLES_ENTRY_SETTINGS}`, unknownKey(unnamedProjectPath, entryKeys, key, VARIABLES_ENTRY_SETTINGS));
-      }
-    }
-    let git: boolean | undefined;
-    if (value.git !== undefined && value.git !== null) {
-      if (typeof value.git === "boolean") git = value.git;
-      else problem(`variables.${projectId}.git`, "git is true or false.", unnamedValue(`${unnamedProjectPath}.git`, "git is true or false."));
-    }
-    let names: string[] | undefined;
-    if (value.names !== undefined && value.names !== null) {
-      if (!Array.isArray(value.names)) {
-        problem(`variables.${projectId}.names`, "names is a list of variable names.", unnamedValue(`${unnamedProjectPath}.names`, "names is a list of variable names."));
-      } else {
-        const valid: string[] = [];
-        let bad = false;
-        for (const item of value.names) {
-          if (typeof item === "string" && VARIABLE_NAME.test(item)) valid.push(item);
-          else bad = true;
-        }
-        if (bad) {
-          const rule = "Each variable name starts with a letter or underscore, followed by letters, digits and underscores.";
-          problem(`variables.${projectId}.names`, rule, unnamedValue(`${unnamedProjectPath}.names`, rule));
-        }
-        const unique = [...new Set(valid)].sort();
-        if (unique.length > MAX_VARIABLE_NAMES) {
-          const rule = `Give at most ${MAX_VARIABLE_NAMES} variable names for a project.`;
-          problem(`variables.${projectId}.names`, rule, unnamedValue(`${unnamedProjectPath}.names`, rule));
-        }
-        if (unique.length) names = unique.slice(0, MAX_VARIABLE_NAMES);
-      }
-    }
-    const cleaned: ProjectVariablesConfig = {
-      ...(names?.length ? { names } : {}),
-      ...(git === false ? { git: false } : {}),
-    };
-    if (Object.keys(cleaned).length) variables[projectId] = cleaned;
+  return choice;
+}
+
+function readVariables(input: unknown, problem: ProblemAt): VariablesConfig | undefined {
+  if (input === undefined) return undefined;
+  if (!isRecord(input)) {
+    problem("variables", `variables must be an object. ${VARIABLES_PART_SETTINGS}`);
+    return undefined;
   }
-  return variables;
+  const partKeys = Object.keys(input);
+  for (const key of partKeys) {
+    if (key !== "everyBox" && key !== "projects") problem(`variables.${key}`, `variables has no "${key}". ${VARIABLES_PART_SETTINGS}`, unknownKey("variables", partKeys, key, VARIABLES_PART_SETTINGS));
+  }
+  const everyBox = input.everyBox === undefined ? undefined : readChoice("variables.everyBox", "variables.everyBox", input.everyBox, problem);
+  const projects: Record<string, VariablesChoice> = {};
+  if (input.projects !== undefined && !isRecord(input.projects)) {
+    problem("variables.projects", "projects must be an object with a choice per BB project, by its ID.");
+  } else if (input.projects !== undefined) {
+    const entries = Object.entries(input.projects);
+    const projectKeys = Object.keys(input.projects);
+    if (entries.length > MAX_VARIABLE_PROJECTS) problem("variables.projects", `Give variables for at most ${MAX_VARIABLE_PROJECTS} projects.`);
+    for (const [projectId, value] of entries.slice(0, MAX_VARIABLE_PROJECTS)) {
+      if (!projectId || projectId.trim() !== projectId || projectId.length > 200 || !VARIABLE_PROJECT_ID.test(projectId)) {
+        problem(`variables.projects.${projectId}`, "A projects key must be a BB project ID.", unknownKey("variables.projects", projectKeys, projectId, "Each key is a BB project ID."));
+        continue;
+      }
+      const choice = readChoice(`variables.projects.${projectId}`, keyPath("variables.projects", projectKeys, projectId), value, problem);
+      if (choice) projects[projectId] = choice;
+    }
+  }
+  const isDefault = everyBox?.pass === "all" && !everyBox.except?.length;
+  const part: VariablesConfig = {
+    ...(everyBox && !isDefault ? { everyBox } : {}),
+    ...(Object.keys(projects).length ? { projects } : {}),
+  };
+  return Object.keys(part).length ? part : undefined;
 }
 
 export const BACKEND_KNOWN_KEYS = ["id", "type", "label", "enabled", "fields", "warm", "projects", "kinds", "onlyWhenNamed", "hosts"] as const;
@@ -782,7 +793,7 @@ export function readDraft(
   const monitor = readMonitor(input.monitor, problem);
   const variables = readVariables(input.variables, problem);
   return {
-    document: { schema: SCHEMA, revision, backends, kinds, general: general as GeneralSettings, ...(Object.keys(images).length ? { images } : {}), ...(monitor ? { monitor } : {}), ...(variables !== undefined ? { variables } : {}) },
+    document: { schema: SCHEMA, revision, backends, kinds, general: general as GeneralSettings, ...(Object.keys(images).length ? { images } : {}), ...(monitor ? { monitor } : {}), ...(variables ? { variables } : {}) },
     secrets,
     problems,
   };

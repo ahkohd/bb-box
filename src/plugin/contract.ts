@@ -249,29 +249,16 @@ export interface ProjectVariablesState {
   readonly id: string;
   readonly name: string;
   readonly readable: boolean;
-  readonly systemNames: readonly string[];
   readonly projectNames: readonly string[];
-  readonly passed: readonly string[];
-  readonly notPassed: readonly string[];
-  readonly missing: readonly string[];
-  readonly git: boolean;
-  readonly configuredNames: readonly string[];
-}
-
-export interface ExtraProjectVariablesState {
-  readonly id: string;
-  readonly git: boolean;
-  readonly configuredNames: readonly string[];
+  readonly names: readonly string[];
 }
 
 export interface VariablesState {
-  readonly configured: boolean;
   readonly readable: boolean;
   readonly projectsReadable: boolean;
   readonly systemNames: readonly string[];
+  readonly everyBoxNames: readonly string[];
   readonly projects: readonly ProjectVariablesState[];
-  readonly extraProjects: readonly ExtraProjectVariablesState[];
-  readonly noticeNames: readonly string[];
 }
 
 /** What starting a thread on a box returns: the new thread, or why it did not start. */
@@ -439,7 +426,6 @@ export const contract = defineRpcContract({
   },
   "config.migrated.remove": { input: z.null(), output: z.custom<{ readonly removed: boolean; readonly state: ConfigState }>() },
   "variables.state": { input: z.object({ fresh: z.boolean().optional() }).nullish(), output: z.custom<VariablesState>() },
-  "variables.dismissNotice": { input: z.null(), output: z.custom<ApplyResult>() },
   /** BB machines that can host Docker boxes, with Docker as it answers through bb-box's relay (042). `recheck` asks that machine's Docker again rather than taking what it said in the last minute. */
   "docker.hosts": { input: z.object({ recheck: z.string().min(1).max(64).optional() }).nullish(), output: z.custom<{ hosts: DockerHostView[] }>() },
   /** What each BB machine offers first-run setup, the server's first, and what stands in the way of boxes joining BB, if anything. */

@@ -56,6 +56,7 @@ import { fakeDaemon, fakeFfmpeg, joined, tempDir, testContext } from "./helpers.
 import { dockerConfig, fakeDockerHost } from "./fake-docker.ts";
 import { dockerDriver } from "../src/backends/docker/index.ts";
 import { DockerBackend } from "../src/backends/docker/backend.ts";
+import { DOCKER_KEYS } from "../src/backends/docker/config.ts";
 import { stoppedTwiceWords } from "../src/device/ios-driver.ts";
 import { wholeCardsOffForFork } from "../src/core/gpu.ts";
 
@@ -150,6 +151,7 @@ async function start(
     events: [] as string[],
     /** Makes threads.get fail with this error, such as a network error. */
     threadsError: null as Error | null,
+    namesError: null as Error | null,
     /** Makes threads.get fail for one thread. */
     threadErrors: new Map<string, Error>(),
     /** The agent CLIs BB finds on every machine, by provider; null: BB cannot say (#561). */
@@ -293,6 +295,7 @@ async function start(
           }) as never,
         machineEnvironment: async () => {
           world.names.push("system");
+          if (world.namesError) throw world.namesError;
           return { builtInGit: { status: world.git, statusMessage: "" }, variables: variables(world.machineVariables) };
         },
       },
@@ -1488,7 +1491,6 @@ test("a ready box becomes a BB machine, and its machine goes before the box", as
   t.after(daemon.stop);
   const { harness, app, world, tool } = await start(undefined, { daemonParent: daemon.parent });
   t.after(() => harness.lifecycle.dispose());
-  await app.configuration.apply({ ...app.configuration.exported(), variables: { [PROJECT]: { names: ["MACHINE_VAR", "PROJECT_VAR"] } } }, app.configuration.document.revision);
   world.names.length = 0;
   // The thread's access is set up while BB's installer runs: it sees ~/.bashrc change.
   world.installer =
@@ -1564,7 +1566,6 @@ test("the enrolment waits for BB's daemon to start a worker with the thread's va
   t.after(daemon.stop);
   const { harness, app, world, tool } = await start(undefined, { daemonParent: daemon.parent });
   t.after(() => harness.lifecycle.dispose());
-  await app.configuration.apply({ ...app.configuration.exported(), variables: { [PROJECT]: { names: ["MACHINE_VAR"] } } }, app.configuration.document.revision);
   // BB shows the machine connected as its installer returns, and its daemon starts the workers a second later.
   world.installer = `: > '${connected}'`;
 
@@ -1602,7 +1603,6 @@ test("box_start waits for the box's BB daemon to start again with a worker with 
   const parent = join(tempDir("daemon"), "daemon-bundle");
   const { harness, app, world, tool } = await start(undefined, { daemonParent: parent });
   t.after(() => harness.lifecycle.dispose());
-  await app.configuration.apply({ ...app.configuration.exported(), variables: { [PROJECT]: { names: ["MACHINE_VAR"] } } }, app.configuration.document.revision);
   // Nothing runs the daemon's program yet, so the enrolment does not wait.
   assert.match(text(await tool("box_acquire", { kind: "linux" })), /BB machine: enrolled/);
   const box = await only(app);
@@ -1626,7 +1626,6 @@ test("commands in an enrolled box keep the thread's access when BB's workers tha
   t.after(daemon.stop);
   const { harness, app, world, tool } = await start(undefined, { daemonParent: daemon.parent, variablesWaitMs: 300 });
   t.after(() => harness.lifecycle.dispose());
-  await app.configuration.apply({ ...app.configuration.exported(), variables: { [PROJECT]: { names: ["MACHINE_VAR"] } } }, app.configuration.document.revision);
   // BB's worker for BB Box's host entry starts a process with the daemon's variables, below the daemon.
   let started: (() => boolean) | null = null;
   world.hostEntry = (_method, hostId) => {
@@ -1779,7 +1778,6 @@ test("without GitHub in BB, a new box waits only for the machine variables a use
   t.after(daemon.stop);
   const { harness, app, world, tool } = await start(undefined, { daemonParent: daemon.parent });
   t.after(() => harness.lifecycle.dispose());
-  await app.configuration.apply({ ...app.configuration.exported(), variables: { [PROJECT]: { names: ["MACHINE_VAR"] } } }, app.configuration.document.revision);
   world.git = "not logged in";
   world.installer = `: > '${connected}'`;
   const started = Date.now();
@@ -3229,7 +3227,7 @@ test("where a stop keeps a box's session, a spare waits stopped as a BB machine,
 test("a Windows kind keeps its spare as a manual machine enrolled ahead, which a claim renames and a release removes, and New box refuses Windows by name (#539)", async (t) => {
   const kind: BoxKind = { ...FAKE_WINDOWS_KIND, capabilities: { ...FAKE_WINDOWS_KIND.capabilities, enrol: true } };
   const shell = join(tempDir("windows-shell"), "pwsh");
-  writeFileSync(shell, `#!/bin/sh\ncase "$2" in *Schedule.Service*) exit 0 ;; *"]::Daemon("*) exit ${ACCESS_CHECK_EXITS.noDaemon} ;; esac\nexit 1\n`);
+  writeFileSync(shell, `#!/bin/sh\ncase "$2" in *Schedule.Service*|*Set-Content*) exit 0 ;; *"]::Daemon("*) exit ${ACCESS_CHECK_EXITS.noDaemon} ;; esac\nexit 1\n`);
   chmodSync(shell, 0o755);
   const { bb, harness, app, world, tool } = await start({ "fake-enabled": true }, { kinds: [kind], shell });
   t.after(() => harness.lifecycle.dispose());
@@ -11459,93 +11457,129 @@ test("on a keepsSession backend, startFailed with unreadable power sets stopTurn
   assert.match(text(await tool("box_enrol", { box: box.name })), /Stopping it turns it off and what is in its memory is lost, unless it answers at the stop/);
 });
 
-test("box_acquire, box_status, bb box status, boxPage RPC, CLI variables commands, and startup notice report unpassed variables", async (t) => {
+test("with nothing set box_acquire and box_status name no variable, and names left out are named there, in bb box status and on the box page", async (t) => {
   const daemon = await fakeDaemon([{ GH_TOKEN: "tok", API_KEY: "a", STRIPE_KEY: "s", PROJ_SECRET: "p" }]);
   t.after(daemon.stop);
   const { harness, app, world, tool } = await start(undefined, { daemonParent: daemon.parent });
   t.after(() => harness.lifecycle.dispose());
   world.machineVariables = ["API_KEY", "STRIPE_KEY"];
   world.projectVariables = ["PROJ_SECRET"];
-
-  await until("startup notice logged", async () =>
-    harness.inspection.logEntries.some((entry) => entry.message.includes("BB has these variables that boxes' commands do not get:")),
-  );
-  const startupLine = harness.inspection.logEntries.find((entry) => entry.message.includes("BB has these variables that boxes' commands do not get:"))!.message;
-  assert.match(startupLine, /Variables/);
-  assert.doesNotMatch(startupLine, /tok|value-/);
-
-  const listUnconfigured = await harness.behavior.runCli(["variables", "list"]);
-  assert.equal(listUnconfigured.exitCode, 0, listUnconfigured.stderr);
-  assert.match(listUnconfigured.stdout ?? "", /BB has variables that boxes' commands do not get:/);
-  assert.match(listUnconfigured.stdout ?? "", /not passed: API_KEY, PROJ_SECRET, STRIPE_KEY/);
+  const notPassed = /BB has these variables that this box's commands do not get/;
 
   const acquired = text(await tool("box_acquire", { kind: "linux" }));
-  assert.match(acquired, /BB has these variables that this box's commands do not get: API_KEY, PROJ_SECRET, STRIPE_KEY\./);
+  assert.doesNotMatch(acquired, notPassed);
   const box = await only(app);
+  assert.doesNotMatch(text(await tool("box_status", { box: box.name })), notPassed);
+  assert.equal(harness.inspection.logEntries.some((entry) => /variables that boxes' commands do not get/.test(entry.message)), false);
 
-  const statusAgent = text(await tool("box_status", { box: box.name }));
-  assert.match(statusAgent, /BB has these variables that this box's commands do not get: API_KEY, PROJ_SECRET, STRIPE_KEY\./);
+  const set = await harness.behavior.runCli(["variables", "set", "--every-box", "--all", "--except", "API_KEY,STRIPE_KEY", "--json"]);
+  assert.equal(set.exitCode, 0, set.stderr);
+  assert.deepEqual(JSON.parse(set.stdout ?? "{}").notPassed, ["API_KEY", "STRIPE_KEY"]);
 
+  const named = /BB has these variables that this box's commands do not get: API_KEY, STRIPE_KEY\./;
+  assert.match(text(await tool("box_status", { box: box.name })), named);
   const statusCli = await harness.behavior.runCli(["status", box.name, "--thread", THREAD]);
-  assert.equal(statusCli.exitCode, 0, statusCli.stderr);
-  assert.match(statusCli.stdout ?? "", /BB has these variables that this box's commands do not get: API_KEY, PROJ_SECRET, STRIPE_KEY\./);
-
+  assert.match(statusCli.stdout ?? "", named);
   const statusJson = await harness.behavior.runCli(["status", box.name, "--thread", THREAD, "--json"]);
-  assert.deepEqual(JSON.parse(statusJson.stdout ?? "{}").unpassedVariables, ["API_KEY", "PROJ_SECRET", "STRIPE_KEY"]);
-
+  assert.deepEqual(JSON.parse(statusJson.stdout ?? "{}").unpassedVariables, ["API_KEY", "STRIPE_KEY"]);
   const page = (await harness.behavior.callRpc("boxPage", { box: box.id })) as { unpassedVariables?: string[] };
-  assert.deepEqual(page.unpassedVariables, ["API_KEY", "PROJ_SECRET", "STRIPE_KEY"]);
+  assert.deepEqual(page.unpassedVariables, ["API_KEY", "STRIPE_KEY"]);
+});
 
-  const dismissed = (await harness.behavior.callRpc("variables.dismissNotice", null)) as { ok: boolean };
-  assert.equal(dismissed.ok, true);
-  assert.deepEqual(app.configuration.document.variables, {});
-  const afterDismiss = (await harness.behavior.callRpc("variables.state", null)) as { configured: boolean; noticeNames: string[] };
-  assert.equal(afterDismiss.configured, true);
-  assert.deepEqual(afterDismiss.noticeNames, []);
+test("bb box variables set takes exactly one place and one choice, stores what it is given and names what does not pass", async (t) => {
+  const { harness, app, world } = await start();
+  t.after(() => harness.lifecycle.dispose());
+  world.machineVariables = ["API_KEY", "STRIPE_KEY"];
+  world.projectVariables = ["PROJ_SECRET"];
+  const git = "GH_TOKEN, GIT_AUTHOR_EMAIL, GIT_AUTHOR_NAME, GIT_COMMITTER_EMAIL, GIT_COMMITTER_NAME";
+  const notPassed = (names: string) => new RegExp(`BB has these variables that do not pass: ${names}\\.`);
+  const cli = (...args: string[]) => harness.behavior.runCli(["variables", ...args]);
+  const stored = () => app.configuration.document.variables;
 
-  const setRes = await harness.behavior.runCli(["variables", "set", "Project one", "--names", "API_KEY,MISSING_VAR", "--git", "off"]);
-  assert.equal(setRes.exitCode, 0, setRes.stderr);
-  assert.deepEqual(app.configuration.document.variables, { [PROJECT]: { names: ["API_KEY", "MISSING_VAR"], git: false } });
+  for (const refused of [
+    ["set", "--all"],
+    ["set", "--every-box", "--project", "Project one", "--all"],
+    ["set", "--every-box"],
+    ["set", "--every-box", "--all", "--none"],
+    ["set", "--every-box", "--only", "A", "--except", "B"],
+    ["set", "--every-box", "--except", "B"],
+    ["set", "--every-box", "--follow"],
+    ["set", "--project", "SecretNoSuchProject", "--all"],
+    ["set", "--every-box", "--only", "BAD=SecretValue"],
+  ]) {
+    const result = await cli(...refused);
+    assert.notEqual(result.exitCode, 0, refused.join(" "));
+    assert.doesNotMatch(result.stderr ?? "", /SecretNoSuchProject|SecretValue/);
+    assert.equal(stored(), undefined, refused.join(" "));
+  }
 
-  const listJson = await harness.behavior.runCli(["variables", "list", "--project", "Project one", "--json"]);
-  assert.equal(listJson.exitCode, 0, listJson.stderr);
-  const parsed = JSON.parse(listJson.stdout ?? "{}") as {
-    configured: boolean;
-    notice: unknown;
-    projects: { id: string; git: boolean; passed: string[]; notPassed: string[]; missing: string[] }[];
-  };
-  assert.equal(parsed.configured, true);
-  assert.equal(parsed.notice, null);
-  assert.equal(parsed.projects.length, 1);
-  assert.equal(parsed.projects[0]!.git, false);
-  assert.deepEqual(parsed.projects[0]!.passed, ["API_KEY"]);
-  assert.deepEqual(parsed.projects[0]!.missing, ["MISSING_VAR"]);
-  assert.ok(parsed.projects[0]!.notPassed.includes("GH_TOKEN"));
-  assert.ok(parsed.projects[0]!.notPassed.includes("STRIPE_KEY"));
+  const only = await cli("set", "--project", "Project one", "--only", "PROJ_SECRET,MISSING_VAR");
+  assert.equal(only.exitCode, 0, only.stderr);
+  assert.deepEqual(stored(), { projects: { [PROJECT]: { pass: "only", names: ["MISSING_VAR", "PROJ_SECRET"] } } });
+  assert.match(only.stdout ?? "", notPassed(`API_KEY, ${git}, STRIPE_KEY`));
 
-  const setAll = await harness.behavior.runCli(["variables", "set", PROJECT, "--names", "API_KEY,PROJ_SECRET,STRIPE_KEY", "--git", "on"]);
-  assert.equal(setAll.exitCode, 0, setAll.stderr);
-  const statusAfterAll = text(await tool("box_status", { box: box.name }));
-  assert.doesNotMatch(statusAfterAll, /BB has these variables that this box's commands do not get:/);
+  const listed = await cli("list", "--json");
+  assert.equal(listed.exitCode, 0, listed.stderr);
+  const parsed = JSON.parse(listed.stdout ?? "{}");
+  assert.equal(parsed.problem, null);
+  assert.deepEqual(parsed.everyBox.choice, { pass: "all" });
+  assert.deepEqual(parsed.everyBox.doesNotPass, []);
+  assert.equal(parsed.projects[0].follows, false);
+  assert.deepEqual(parsed.projects[0].passes, ["PROJ_SECRET"]);
+  assert.deepEqual(parsed.projects[0].doesNotPass, ["API_KEY", ...git.split(", "), "STRIPE_KEY"]);
+  assert.deepEqual(parsed.projects[0].missing, ["MISSING_VAR"]);
 
-  const cleared = await harness.behavior.runCli(["variables", "set", "Project one", "--names", ""]);
-  assert.equal(cleared.exitCode, 0, cleared.stderr);
-  assert.deepEqual(app.configuration.document.variables, {});
+  const none = await cli("set", "--every-box", "--none", "--check");
+  assert.equal(none.exitCode, 0, none.stderr);
+  assert.match(none.stdout ?? "", notPassed(`API_KEY, ${git}, PROJ_SECRET, STRIPE_KEY`));
+  assert.equal(stored()?.everyBox, undefined, "a check saves nothing");
 
-  const badProject = await harness.behavior.runCli(["variables", "set", "SecretNoSuchProject", "--names", "API_KEY"]);
-  assert.notEqual(badProject.exitCode, 0);
-  assert.doesNotMatch(badProject.stderr ?? "", /SecretNoSuchProject/);
+  const all = await cli("set", "--project", PROJECT, "--all");
+  assert.equal(all.exitCode, 0, all.stderr);
+  assert.deepEqual(stored(), { projects: { [PROJECT]: { pass: "all" } } });
+  assert.match(all.stdout ?? "", /Every variable BB has passes\./);
 
-  world.projectKind = "personal";
-  const personalSet = await harness.behavior.runCli(["variables", "set", "Project one", "--names", "API_KEY"]);
-  assert.equal(personalSet.exitCode, 0, personalSet.stderr);
-  assert.deepEqual(app.configuration.document.variables, { [PROJECT]: { names: ["API_KEY"] } });
+  const followed = await cli("set", "--project", "Project one", "--follow");
+  assert.equal(followed.exitCode, 0, followed.stderr);
+  assert.equal(stored(), undefined);
+  assert.match((await cli("list")).stdout ?? "", /Project one \([^)]+\): same as every box \(every variable\)/);
 
-  const ownMachine = await app.boxes.acquire({ threadId: OPERATOR, projectId: null, kind: "linux", name: "my-own-box" });
-  await app.boxes.settled(ownMachine);
-  await until("machine enrolled", async () => ((await app.boxes.find(ownMachine.id))?.enrol.state === "enrolled"));
-  const ownPage = (await harness.behavior.callRpc("boxPage", { box: ownMachine.id })) as { unpassedVariables?: string[] };
-  assert.equal(ownPage.unpassedVariables, undefined);
+  world.namesError = new Error("BB is restarting.");
+  const unanswered = await cli("set", "--every-box", "--only", "");
+  assert.equal(unanswered.exitCode, 0, unanswered.stderr);
+  assert.match(unanswered.stdout ?? "", /BB did not answer, so the variables that do not pass are not listed\./);
+  assert.deepEqual(stored(), { everyBox: { pass: "only", names: [] } });
+});
+
+test("bb box variables list and the state say a stored setting that cannot be read gives boxes none of BB's variables", async (t) => {
+  const { harness, app, world } = await start();
+  t.after(() => harness.lifecycle.dispose());
+  world.machineVariables = ["API_KEY"];
+  (app.configuration.document as { variables?: unknown }).variables = "SecretValue";
+
+  const listed = await harness.behavior.runCli(["variables", "list"]);
+  assert.equal(listed.exitCode, 0, listed.stderr);
+  assert.match(listed.stdout ?? "", /BB Box cannot read the Variables setting, so boxes get none of BB's variables\./);
+  assert.match(listed.stdout ?? "", /Every box: cannot be read/);
+  assert.doesNotMatch(listed.stdout ?? "", /SecretValue/);
+  const set = await harness.behavior.runCli(["variables", "set", "--every-box", "--all"]);
+  assert.notEqual(set.exitCode, 0, "a save cannot drop what it cannot read");
+  assert.equal((app.configuration.document as { variables?: unknown }).variables, "SecretValue");
+
+  for (const stored of [{ projects: [1] }, "SecretValue"]) {
+    for (const choice of [["--all"], ["--none"], ["--only", "A"], ["--follow"]]) {
+      (app.configuration.document as { variables?: unknown }).variables = stored;
+      const refused = await harness.behavior.runCli(["variables", "set", "--project", "Project one", ...choice]);
+      assert.notEqual(refused.exitCode, 0, choice.join(" "));
+      assert.match(refused.stderr ?? "", /Put it right with bb box config show and bb box config apply\./);
+    }
+  }
+
+  const unread = { everyBox: { pass: "all", except: null } };
+  (app.configuration.document as { variables?: unknown }).variables = unread;
+  const other = await harness.behavior.runCli(["variables", "set", "--project", "Project one", "--none"]);
+  assert.notEqual(other.exitCode, 0, "a save for a project cannot drop the choice for every box");
+  assert.deepEqual((app.configuration.document as { variables?: unknown }).variables, unread);
 });
 
 test("a box a person adds is refused, and not recorded with no project, while BB cannot say which project the thread is in", async (t) => {
@@ -11559,4 +11593,40 @@ test("a box a person adds is refused, and not recorded with no project, while BB
   world.threadErrors.delete(THREAD);
   await harness.behavior.callRpc("acquire", { threadId: THREAD, kind: "linux" });
   assert.equal((await app.boxes.list(THREAD))[0]?.projectId, PROJECT);
+});
+
+test("Build and create changes nothing while BB cannot say which project the thread is in, and gives the box that project once it can", async (t) => {
+  const KIND = "linux-desktop-cpu";
+  const root = tempDir("desktop-on-demand");
+  const { harness, app, world } = await start({ "fake-enabled": false }, {
+    drivers: [{ ...dockerDriver, create: (_config, context) => new FakeBackend({ root, id: context.id, storage: context.storage, installId: context.installId, warm: context.warm, kinds: [{ ...FAKE_KINDS[0]!, id: KIND }] }) }],
+  });
+  t.after(() => harness.lifecycle.dispose());
+  const before = app.configuration.exported();
+  const applied = await app.configuration.apply({
+    ...before,
+    variables: { everyBox: { pass: "all" }, projects: { [PROJECT]: { pass: "none" } } },
+    backends: [{ id: "docker", type: "docker", enabled: true, fields: { host: "bb:host-1", [DOCKER_KEYS.desktopImage]: "" } }],
+  }, before.revision);
+  assert.ok(applied.ok, JSON.stringify(applied));
+  app.dockerImages.ensure = async () => ({ state: "built", targets: [], detail: null, startedAt: 0, endedAt: 0 });
+  const desktopImage = () => app.configuration.document.backends[0]!.fields[DOCKER_KEYS.desktopImage];
+  const build = (threadId: string) => harness.behavior.callRpc("setup.desktop", { threadId, hostId: "host-1" }).then((said) => JSON.stringify(said), String);
+
+  world.threadErrors.set(THREAD, new Error("BB did not answer"));
+  assert.match(await build(THREAD), new RegExp(`BB could not say which project thread ${THREAD} is in, so nothing was changed\\.`));
+  assert.equal(desktopImage(), "");
+  assert.deepEqual(await app.boxes.list(THREAD), []);
+
+  world.threadErrors.delete(THREAD);
+  await build(THREAD);
+  assert.equal(desktopImage(), undefined);
+  await until("the desktop box", async () => (await app.boxes.list(THREAD)).length === 1);
+  assert.equal((await app.boxes.list(THREAD))[0]!.projectId, PROJECT);
+
+  const turnedOff = app.configuration.exported();
+  await app.configuration.apply({ ...turnedOff, backends: [{ id: "docker", type: "docker", enabled: true, fields: { host: "bb:host-1", [DOCKER_KEYS.desktopImage]: "" } }] }, turnedOff.revision);
+  await build("operator");
+  await until("the operator's desktop box", async () => (await app.boxes.list("operator")).length === 1);
+  assert.equal((await app.boxes.list("operator"))[0]!.projectId, null);
 });

@@ -503,21 +503,23 @@ A box is a resource of its thread and gets what the thread's machine has.
 - **Variables.** BB gives the thread's Git credentials and machine
   variables to its daemon in the box. Each command bb-box runs, and each
   SSH session through the box's `~/.bashrc` (`~/.zshenv` on macOS), takes
-  only the variables named for the box's project in the configuration's
-  `variables` part, plus `GH_TOKEN` and the four `GIT_*` identity names by
-  default, from a process of that daemon as it starts: from `/proc` on
-  Linux, from `ps -E` on macOS, and through each process's PEB on Windows,
-  for bb-box's own commands only (#560;
-  [155](decisions/155-a-boxs-commands-get-only-the-variables-named-for-its-project.md);
+  the variables that pass from a process of that daemon as it starts: from
+  `/proc` on Linux, from `ps -E` on macOS, and through each process's PEB
+  on Windows, for bb-box's own commands only (#560;
+  [158](decisions/158-a-boxs-commands-get-every-variable-unless-a-person-chooses.md);
   [BB request 8](bb-requests.md#8-give-a-machines-own-commands-its-variables)).
-  Your own machines, also while transferred to a thread, are not filtered
-  and keep every name. Boxes without a project and spares get only the five
-  Git names. Setting `git: false` for a project removes all five Git names
-  unless listed in `names`. The values never reach the disk. bb-box's host
-  entry keeps a process with the current filtered values running in a
-  worker of the daemon (`src/host/access.ts`), so commands always find one.
-  Saving a change to `variables` rewrites ready boxes' env files at once
-  through `#refreshEnvFiles`. This keeps values out of printed
+  Every variable passes unless the configuration's `variables` part says
+  otherwise: `everyBox` holds the choice for every box, and `projects` a
+  choice per project, which replaces it. A choice is every variable but
+  some, only the listed ones, or none. Your own machines, also while
+  transferred to a thread, are not filtered and keep every name. A choice
+  that cannot be read passes nothing to the boxes it covers. The values
+  never reach the disk. bb-box's host entry keeps a process with the
+  current filtered values running in a worker of the daemon
+  (`src/host/access.ts`), so commands always find one. Saving a change to
+  `variables` rewrites ready boxes' env files at once through
+  `#refreshEnvFiles`, and a claim of a spare or a transfer writes the new
+  holder's names before it returns. This keeps values out of printed
   environments; it is not a wall, as a process of the same user can read
   BB's own processes in the box. A thread that runs on the box, and BB's
   terminals there, get their variables from BB, not from this setting. A

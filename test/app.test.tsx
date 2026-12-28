@@ -840,24 +840,7 @@ function server(initial: BoxView[], options: { projects?: { id: string; name: st
     "config.migrated.remove": () => ({ removed: true, state: configState({ ...options.config, migrated: null }) }),
     "variables.state": () => {
       if (typeof options.variablesState === "function") return options.variablesState();
-      return (
-        options.variablesState ?? {
-          configured: true,
-          readable: true,
-          projectsReadable: true,
-          systemNames: [],
-          projects: [],
-          extraProjects: [],
-          noticeNames: [],
-        }
-      );
-    },
-    "variables.dismissNotice": () => {
-      changes.push("variables.dismissNotice");
-      const current = applied ?? options.config?.document ?? configState(options.config ?? {}).document;
-      const next = current.revision + 1;
-      applied = { ...current, revision: next, variables: current.variables ?? {} };
-      return { ok: true, state: configState({ ...options.config, document: applied, revision: next, receipts: [...receipts] }), problems: [] };
+      return options.variablesState ?? { readable: true, projectsReadable: true, systemNames: [], everyBoxNames: [], projects: [] };
     },
     // BB machines that can host Docker boxes (042), switched as the tests ask.
     "docker.hosts": () => ({ hosts: dockerHosts }),
@@ -14152,104 +14135,96 @@ test("the thread panel shows since-time and last error for both unanswered-start
   await waitFor(() => expect(unknownStopCalls).toBe(1));
 });
 
-test("Variables settings page lists projects, toggles names and Git access, removes missing names, and says when BB did not answer", async () => {
-  let variablesState: VariablesState = {
-    configured: false,
-    readable: true,
-    projectsReadable: true,
-    systemNames: ["API_KEY", "STRIPE_KEY"],
-    projects: [
-      {
-        id: "proj_a",
-        name: "Project Alpha",
-        readable: true,
-        systemNames: ["API_KEY", "STRIPE_KEY"],
-        projectNames: ["PROJ_SECRET"],
-        passed: ["API_KEY", "GH_TOKEN"],
-        notPassed: ["PROJ_SECRET", "STRIPE_KEY"],
-        missing: ["OLD_VAR"],
-        git: true,
-        configuredNames: ["API_KEY", "OLD_VAR"],
-      },
-    ],
-    extraProjects: [],
-    noticeNames: ["API_KEY", "PROJ_SECRET", "STRIPE_KEY"],
-  };
+const GIT_NAMES_TICKED = ["GH_TOKEN", "GIT_AUTHOR_EMAIL", "GIT_AUTHOR_NAME", "GIT_COMMITTER_EMAIL", "GIT_COMMITTER_NAME"];
+
+function variablesPage(variables: ConfigDocument["variables"], state: VariablesState | (() => Promise<VariablesState>)) {
   const baseDoc = configState({}).document;
   const mock = server([], {
-    config: {
-      document: { ...baseDoc, variables: { proj_a: { names: ["API_KEY", "OLD_VAR"] } } },
-    },
-    variablesState: () => variablesState,
+    config: { document: { ...baseDoc, ...(variables ? { variables } : {}) } },
+    variablesState: state,
   });
   const slot = settings(mock.handlers, "#option/variables");
+  const sent = () => mock.changes.filter((change) => change.startsWith("apply ")).map((change) => (JSON.parse(change.slice(change.indexOf("{"))) as ConfigDocument).variables);
+  const chooseFor = async (scope: string, choice: string) => {
+    await slot.findByRole("combobox", { name: `Variables for ${scope}` });
+    await choose(`Variables for ${scope}`, choice);
+  };
+  return { slot, sent, chooseFor };
+}
+
+const VARIABLES_STATE: VariablesState = {
+  readable: true,
+  projectsReadable: true,
+  systemNames: ["API_KEY"],
+  everyBoxNames: ["API_KEY", "PROJ_SECRET"],
+  projects: [{ id: "proj_a", name: "Project Alpha", readable: true, projectNames: ["PROJ_SECRET"], names: ["API_KEY", "PROJ_SECRET"] }],
+};
+
+test("Variables settings page switches names off under All and keeps a project's own choice apart from every box", async () => {
+  const { slot, sent, chooseFor } = variablesPage(undefined, VARIABLES_STATE);
   await slot.findByRole("heading", { name: "Variables" });
-  expect(await slot.findByText("Project Alpha")).toBeTruthy();
-  expect(slot.getByText("API_KEY")).toBeTruthy();
-  expect(slot.getByText("PROJ_SECRET")).toBeTruthy();
-  expect(slot.getByText("OLD_VAR")).toBeTruthy();
-  expect(slot.getByText("Not in BB now")).toBeTruthy();
+  expect((await slot.findByRole("switch", { name: "Pass API_KEY to every box" })).getAttribute("aria-checked")).toBe("true");
+  expect(slot.getByText("Same as every box: every variable.")).toBeTruthy();
+  expect(slot.queryByRole("switch", { name: "Pass API_KEY to Project Alpha" })).toBeNull();
 
-  const projSwitch = slot.getByRole("switch", { name: "Pass PROJ_SECRET to Project Alpha's boxes" });
-  expect(projSwitch.getAttribute("aria-checked")).toBe("false");
-  fireEvent.click(projSwitch);
-  await waitFor(() => expect(mock.changes.some((change) => change.includes('"PROJ_SECRET"'))).toBe(true));
+  fireEvent.click(slot.getByRole("switch", { name: "Pass API_KEY to every box" }));
+  await waitFor(() => expect(sent().at(-1)).toEqual({ everyBox: { pass: "all", except: ["API_KEY"] } }));
+  await waitFor(() => expect(slot.getByText("Same as every box: every variable but API_KEY.")).toBeTruthy());
 
-  const gitSwitch = slot.getByRole("switch", { name: "Git access for Project Alpha" });
-  expect(gitSwitch.getAttribute("aria-checked")).toBe("true");
-  fireEvent.click(gitSwitch);
-  await waitFor(() => expect(mock.changes.some((change) => change.includes('"git":false'))).toBe(true));
+  await chooseFor("Project Alpha", "All");
+  await waitFor(() => expect(sent().at(-1)).toEqual({ everyBox: { pass: "all", except: ["API_KEY"] }, projects: { proj_a: { pass: "all" } } }));
+  expect((await slot.findByRole("switch", { name: "Pass API_KEY to Project Alpha" })).getAttribute("aria-checked")).toBe("true");
 
-  const removeOld = slot.getByRole("button", { name: "Remove OLD_VAR from Project Alpha" });
-  fireEvent.click(removeOld);
-  await waitFor(() => {
-    const lastApply = mock.changes.filter((change) => change.startsWith("apply ")).at(-1) ?? "";
-    expect(lastApply).not.toContain("OLD_VAR");
-  });
+  await chooseFor("Project Alpha", "Same as every box");
+  await waitFor(() => expect(sent().at(-1)).toEqual({ everyBox: { pass: "all", except: ["API_KEY"] } }));
+});
+
+test("Variables settings page starts Only listed with the five Git names ticked, in one save, and lets them go", async () => {
+  const { slot, sent, chooseFor } = variablesPage(undefined, VARIABLES_STATE);
+  await chooseFor("Project Alpha", "Only listed");
+  await waitFor(() => expect(sent()).toEqual([{ projects: { proj_a: { pass: "only", names: GIT_NAMES_TICKED } } }]));
+  await waitFor(() => expect(slot.getByRole("switch", { name: "Pass API_KEY to Project Alpha" }).getAttribute("aria-checked")).toBe("false"));
+
+  fireEvent.click(slot.getByRole("switch", { name: "Pass API_KEY to Project Alpha" }));
+  await waitFor(() => expect(sent().at(-1)).toEqual({ projects: { proj_a: { pass: "only", names: ["API_KEY", ...GIT_NAMES_TICKED] } } }));
+  fireEvent.click(await slot.findByRole("button", { name: "Remove GH_TOKEN from Project Alpha" }));
+  await waitFor(() => expect(sent().at(-1)).toEqual({ projects: { proj_a: { pass: "only", names: ["API_KEY", ...GIT_NAMES_TICKED.slice(1)] } } }));
+
+  await chooseFor("Project Alpha", "None");
+  await waitFor(() => expect(sent().at(-1)).toEqual({ projects: { proj_a: { pass: "none" } } }));
+  expect(await slot.findByText("None of BB's variables pass, the Git names included.")).toBeTruthy();
+});
+
+test("Variables settings page shows and removes listed names BB does not have now, and keeps them changeable when BB does not answer", async () => {
+  const stored = { everyBox: { pass: "all", except: ["OLD_VAR"] }, projects: { proj_gone: { pass: "only", names: ["LOST_VAR"] } } } as const;
+  const answered = variablesPage(stored, VARIABLES_STATE);
+  expect(await answered.slot.findByText("A project no longer in BB")).toBeTruthy();
+  expect(answered.slot.getAllByText("Not in BB now").length).toBe(2);
+  fireEvent.click(answered.slot.getByRole("button", { name: "Remove OLD_VAR from every box" }));
+  await waitFor(() => expect(answered.sent().at(-1)).toEqual({ projects: stored.projects }));
 
   cleanup();
   forgetLive();
-  variablesState = {
-    configured: true,
-    readable: false,
-    projectsReadable: false,
-    systemNames: [],
-    projects: [],
-    extraProjects: [],
-    noticeNames: [],
-  };
-  const unread = settings(server([], { variablesState }).handlers, "#option/variables");
-  expect(await unread.findByText("BB did not answer for its projects or variable names.")).toBeTruthy();
+  const unanswered = variablesPage(stored, () => Promise.reject(new Error("BB is restarting.")));
+  expect(await unanswered.slot.findByText("BB did not list its variable names.")).toBeTruthy();
+  expect(unanswered.slot.getByText("OLD_VAR")).toBeTruthy();
+  expect(unanswered.slot.getByText("LOST_VAR")).toBeTruthy();
+  fireEvent.click(unanswered.slot.getByRole("button", { name: "Remove LOST_VAR from proj_gone" }));
+  await waitFor(() => expect(unanswered.sent().at(-1)).toEqual({ everyBox: stored.everyBox, projects: { proj_gone: { pass: "only", names: [] } } }));
 });
 
-test("Boxes page shows one notice when variables is unset and BB has unpassed names, links to Variables settings, and Dismiss saves variables", async () => {
-  let dismissed = false;
-  const mock = server([box({ id: "box_1", name: "bright-fox" })], {
-    variablesState: () => ({
-      configured: dismissed,
-      readable: true,
-      projectsReadable: true,
-      systemNames: ["API_KEY", "STRIPE_KEY"],
-      projects: [],
-      extraProjects: [],
-      noticeNames: dismissed ? [] : ["API_KEY", "STRIPE_KEY"],
-    }),
-  });
-  const handlers = {
-    ...mock.handlers,
-    "variables.dismissNotice": (input: null) => {
-      dismissed = true;
-      return mock.handlers["variables.dismissNotice"](input);
-    },
-  };
-  const page = boxesPage(handlers);
-  expect(await page.findByText("Some BB variables are not passed to boxes")).toBeTruthy();
-  expect(page.getByText("API_KEY, STRIPE_KEY")).toBeTruthy();
-  expect(page.getByRole("link", { name: "Open Variables settings" }).getAttribute("href")).toBe("/settings/plugins/bb-box#option/variables");
+test("Variables settings page says in one line that a stored setting cannot be read, and does not crash", async () => {
+  const whole = variablesPage("SecretValue" as never, VARIABLES_STATE);
+  expect(await whole.slot.findByText(/BB Box cannot read the Variables setting, so boxes get none of BB's variables\./)).toBeTruthy();
+  expect(whole.slot.queryByRole("combobox", { name: /^Variables for/ })).toBeNull();
+  expect(whole.slot.queryByText(/SecretValue/)).toBeNull();
 
-  fireEvent.click(page.getByRole("button", { name: "Dismiss" }));
-  await waitFor(() => expect(mock.changes).toContain("variables.dismissNotice"));
-  await waitFor(() => expect(page.queryByText("Some BB variables are not passed to boxes")).toBeNull());
+  cleanup();
+  forgetLive();
+  const one = variablesPage({ projects: { proj_a: "SecretValue" } } as never, VARIABLES_STATE);
+  expect(await one.slot.findByText(/cannot read the choice of project proj_a/)).toBeTruthy();
+  await one.chooseFor("Project Alpha", "None");
+  await waitFor(() => expect(one.sent().at(-1)).toEqual({ projects: { proj_a: { pass: "none" } } }));
 });
 
 test("Box page shows unpassed variable names with a link to Variables settings when present", async () => {
@@ -14262,41 +14237,3 @@ test("Box page shows unpassed variable names with a link to Variables settings w
   expect(page.getByRole("link", { name: "Variables settings" }).getAttribute("href")).toBe("/settings/plugins/bb-box#option/variables");
 });
 
-test("Variables settings page offers the built-in Git names one by one only while Git access is off", async () => {
-  const baseDoc = configState({}).document;
-  const gitNames = ["GH_TOKEN", "GIT_AUTHOR_EMAIL", "GIT_AUTHOR_NAME", "GIT_COMMITTER_EMAIL", "GIT_COMMITTER_NAME"];
-  const mock = server([], {
-    config: { document: { ...baseDoc, variables: {} } },
-    variablesState: {
-      configured: true,
-      readable: true,
-      projectsReadable: true,
-      systemNames: [],
-      projects: [
-        {
-          id: "proj_git",
-          name: "Git Only Project",
-          readable: true,
-          systemNames: [],
-          projectNames: [],
-          passed: gitNames,
-          notPassed: [],
-          missing: [],
-          git: true,
-          configuredNames: [],
-        },
-      ],
-      extraProjects: [],
-      noticeNames: [],
-    },
-  });
-  const slot = settings(mock.handlers, "#option/variables");
-  expect(await slot.findByText("Git Only Project")).toBeTruthy();
-  for (const name of gitNames) expect(slot.queryByRole("switch", { name: `Pass ${name} to Git Only Project's boxes` })).toBeNull();
-
-  fireEvent.click(slot.getByRole("switch", { name: "Git access for Git Only Project" }));
-  await waitFor(() => expect(mock.changes.some((change) => change.includes('"git":false'))).toBe(true));
-
-  fireEvent.click(slot.getByRole("switch", { name: "Pass GIT_AUTHOR_NAME to Git Only Project's boxes" }));
-  await waitFor(() => expect(mock.changes.some((change) => change.includes('"GIT_AUTHOR_NAME"'))).toBe(true));
-});

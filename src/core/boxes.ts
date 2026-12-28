@@ -80,7 +80,7 @@ import type { GeneralConfig } from "./config.ts";
 import type { CheckId } from "./checks.ts";
 import { backendOffersKind, type ImageConfig } from "./document.ts";
 import { quote } from "../transports/process.ts";
-import { accessFileRewrite, accessGroups, accessNames, accessProject, command, envScript, jobOutputIncomplete, jobScript, timedOutExits, type Access, type AccessProject, type Session } from "./in-box.ts";
+import { accessFileRemoval, accessFileRewrite, accessGroups, accessNames, accessProject, command, envScript, jobOutputIncomplete, jobScript, timedOutExits, type Access, type AccessProject, type Session } from "./in-box.ts";
 import { generateName, isFriendlyName, isMachineName } from "./names.ts";
 import { FORK_SAFE_PROBE_MS, MARKER_WRITE_MS, forkVerdict, identityStatusScript, parseIdentityStatus, readForkSafe, readForkSeen, readsForkSafetyAtStop, writeIdentityMarker, type ForkSafety, type HeldIdentity, type StoppedForkSafety } from "./identity.ts";
 import { forksOn } from "./snapshot.ts";
@@ -897,6 +897,7 @@ export interface BoxesDeps {
   renameMachine?(box: BoxRecord): Promise<void>;
   spareSettled?(box: BoxRecord): Promise<SpareSettling>;
   spareClaimed?(box: BoxRecord): void;
+  awaitAccess?(box: BoxRecord): Promise<void>;
   /**
    * Which of BB's variables commands in a box enrolled as a BB machine take
    * from its daemon, so they have the thread's access. Null for none.
@@ -1172,6 +1173,10 @@ function receivedWords(answer: TransferAnswer, backend?: Pick<Backend, "homeVolu
     ...(box.usersMachine ? fromUsersMachinesWords(box, backend) : FROM_A_THREAD),
     ...(box.guest?.endsAt === undefined ? [] : [endsAtWords(box, box.guest.endsAt, box.guest.endsWhy)]),
   ].join(" ");
+}
+
+function unwrittenWords(box: Pick<BoxRecord, "name">, handed: "acquired" | "transferred", why: string): string {
+  return `Box ${box.name} is ${handed}, but its env file is not written for its new holder. ${why} Shells in it may not have the holder's variables until a command or a sweep writes the file.`;
 }
 
 export function forgetRefusal(box: Pick<BoxRecord, "name" | "backendLabel">): BoxError {
@@ -1746,6 +1751,24 @@ export function extraFeatures(box: Pick<BoxRecord, "requires" | "capabilities">)
 const recordKey = (threadId: string, boxId: string) => `box/${threadId}/${boxId}`;
 const checkedGpuKey = (boxId: string) => `gpu-check/${boxId}`;
 const envFileKey = (boxId: string) => `env-file/${boxId}`;
+
+interface SpareClaim {
+  readonly box: BoxRecord;
+  readonly spare: BoxRecord;
+  readonly stamp: string | undefined;
+}
+
+interface EnvFileBuilt {
+  readonly env: string;
+  readonly names: readonly string[];
+  readonly allOf: readonly (readonly string[])[];
+  readonly project?: AccessProject;
+  readonly known: boolean;
+}
+
+function listedInEnvFile(names: EnvFileNames): string {
+  return JSON.stringify([names.names, names.allOf, names.project?.names.length ? names.project : null]);
+}
 const RECOVERY_READ_MS = 15_000;
 const indexKey = (boxId: string) => `index/${boxId}`;
 const keptHomeRelinquishedKey = (boxId: string) => `kept-home-relinquished/${boxId}`;
@@ -2645,7 +2668,7 @@ export class Boxes {
         if (input.name !== undefined && taken.has(input.name)) throw new BoxError("invalid_name", `There is a machine called ${input.name} already.`);
         const claimSpare = async (among: readonly OfferedKind[] = first) => (claims ? await this.#claim({ ...input, askedDevice, slim, asking }, [...among], spareRank, features, sizeFor, gpuFor, taken, requested, image?.name ?? null) : null);
         const spare = slotByDefault ? null : await claimSpare();
-        if (spare) return { box: spare.box, claimed: spare.from };
+        if (spare) return { box: spare.box, claimed: spare };
         const id = newBoxId(this.#random);
         const name = input.name ?? generateName(await this.#liveNames(taken), this.#random);
         const createdAt = this.#now();
@@ -2668,7 +2691,7 @@ export class Boxes {
             : null;
         if (!slot && slotByDefault) {
           const fallback = await claimSpare();
-          if (fallback) return { box: fallback.box, claimed: fallback.from };
+          if (fallback) return { box: fallback.box, claimed: fallback };
         }
         const placedIn: Record<string, number> = slot ? { "shared-host": this.#now() - createdAt } : {};
         const placeAmong = (among: readonly OfferedKind[]) =>
@@ -2684,7 +2707,7 @@ export class Boxes {
           : await this.#placeReservedFirst(first, fallback, placeAmong, claimSpare).catch((error: unknown) => {
               throw this.#withNoSlotWords(this.#withSharedHint(error, wanted, input.shared, impliedOwnVm, offered), noSlotWords);
             });
-        if ("spare" in placed) return { box: placed.spare.box, claimed: placed.spare.from };
+        if ("spare" in placed) return { box: placed.spare.box, claimed: placed.spare };
         const { chosen } = placed;
         if (tried && !chosen.backend.images?.startsFrom) throw new BoxError("unsupported", `${chosen.backend.label} starts no box from a build.`);
         // A current baked build of the image on the backend chosen starts the box with it (049); otherwise its script runs at start.
@@ -2728,6 +2751,7 @@ export class Boxes {
         return { box: written, claimed: null };
       }),
     );
+    const unwritten = claimed !== null && box.state === "ready" ? await this.#giveNewHolderAccess(claimed.spare, box, claimed.stamp) : null;
     if (claimed !== null && box.state === "stopped") {
       // A spare that waited stopped (#539): it starts first, as a hibernated VM cannot be relabelled, and the start reconnects its machine.
       void this.#chain(box.id, async () => {
@@ -2751,11 +2775,12 @@ export class Boxes {
         }
         return timed ?? started;
       }).then(
-        (started) => this.#claimed(started, claimed),
+        (started) => this.#claimed(started, claimed.spare.name),
         (error) => this.#deps.logError("start a claimed spare", error),
       );
-    } else if (claimed !== null) this.#claimed(box, claimed);
+    } else if (claimed !== null) this.#claimed(box, claimed.spare.name);
     else this.#startAcquire(box);
+    if (unwritten !== null) throw new BoxError("unreachable", unwrittenWords(box, "acquired", unwritten));
     return box;
   }
 
@@ -2866,7 +2891,7 @@ export class Boxes {
     requested: number,
     /** The project's image the box gets, whose spares alone it claims; a kind's spares have none. */
     imageName: string | null,
-  ): Promise<{ box: BoxRecord; from: string } | null> {
+  ): Promise<SpareClaim | null> {
     return this.#locked(SPARES, async () => {
       // A spare of an old build skipped here: the upkeep is asked to replace it now.
       let stale = false;
@@ -2925,6 +2950,7 @@ export class Boxes {
             ...(input.slim !== null ? { slim: input.slim } : {}),
             timings: { spare: ms, total: ms },
           };
+          const stamp = await this.#deps.kv.get<string>(envFileKey(spare.id));
           await this.#deps.kv.set(indexKey(box.id), box.threadId);
           await this.#write(box);
           const claimedAt = this.#now();
@@ -2936,7 +2962,7 @@ export class Boxes {
           await this.#deps.kv.delete(recordKey(SPARES, box.id));
           if (spare.image?.from) await this.#clearSpareFailed(spare.image.name, spare.backend, spare.kind, spare.image.from);
           this.#deps.notify(SPARES);
-          return { box, from: spare.name };
+          return { box, spare, stamp };
         }
         return null;
       })();
@@ -3606,10 +3632,11 @@ export class Boxes {
         const taken = new Set((await this.list(OPERATOR)).filter((box) => box.state !== "gone").map((box) => box.name));
         const name = isMachineName(current.name) && !taken.has(current.name) ? current.name : generateName(await this.#liveNames(taken), this.#random);
         const yours: BoxRecord = { ...current, threadId: OPERATOR, projectId: null, name };
+        const stamp = await this.#deps.kv.get<string>(envFileKey(current.id));
         await this.#deps.kv.set(indexKey(yours.id), OPERATOR);
         await this.#write(yours);
         await this.#deps.kv.delete(recordKey(SPARES, yours.id));
-        return { box: yours, from: current.name };
+        return { box: yours, spare: current, stamp, from: current.name };
       }),
     );
     if (!moved) return false;
@@ -3622,7 +3649,10 @@ export class Boxes {
         (started) => this.#renamed(started, from),
         (error) => this.#deps.logError("start a spare that is yours", error),
       );
-    } else this.#renamed(box, from);
+    } else {
+      if (box.state === "ready") await this.#giveNewHolderAccess(moved.spare, box, moved.stamp);
+      this.#renamed(box, from);
+    }
     return true;
   }
 
@@ -3794,8 +3824,8 @@ export class Boxes {
     first: readonly OfferedKind[],
     fallback: readonly OfferedKind[],
     placeAmong: (among: readonly OfferedKind[]) => Promise<OfferedKind>,
-    claimSpare: (among: readonly OfferedKind[]) => Promise<{ box: BoxRecord; from: string } | null>,
-  ): Promise<{ readonly chosen: OfferedKind } | { readonly spare: { box: BoxRecord; from: string } }> {
+    claimSpare: (among: readonly OfferedKind[]) => Promise<SpareClaim | null>,
+  ): Promise<{ readonly chosen: OfferedKind } | { readonly spare: SpareClaim }> {
     try {
       return { chosen: await placeAmong(first) };
     } catch (error) {
@@ -4710,13 +4740,17 @@ export class Boxes {
     const doing = this.#transferHold(box) ?? (this.#work.has(box.id) ? HAS_WORK_IN_PROGRESS : null);
     if (doing) throw heldWords(box, doing);
     const general = await this.#deps.general();
+    const stamp = await this.#deps.kv.get<string>(envFileKey(box.id));
     const moved = await this.#chain(box.id, async () => {
       const handed = await this.#lockedPair(from, to, () => this.#handOver(box, to, general, who));
       this.#deps.transferred?.(handed.box, from);
       return { ...handed, box: await this.#payRelabel(handed.box) };
     });
+    const unwritten = moved.box.state === "ready" ? await this.#giveNewHolderAccess(box, moved.box, stamp) : null;
     this.#machineRenamed(moved.box);
-    if (ownedByThread(to)) void this.#deps.tell?.(to, receivedWords(moved, this.#deps.backends.get(moved.box.backend))).catch((error) => this.#deps.logError("tell a thread it holds a box", error));
+    const words = [receivedWords(moved, this.#deps.backends.get(moved.box.backend)), ...(unwritten === null ? [] : [unwrittenWords(moved.box, "transferred", unwritten)])].join(" ");
+    if (ownedByThread(to)) void this.#deps.tell?.(to, words).catch((error) => this.#deps.logError("tell a thread it holds a box", error));
+    if (unwritten !== null) throw new BoxError("unreachable", unwrittenWords(moved.box, "transferred", unwritten));
     return moved;
   }
 
@@ -6951,9 +6985,14 @@ export class Boxes {
   ): Promise<void> {
     const fresh = options?.fresh ?? Symbol();
     const built = await this.#envFileBuilt(box, fresh, options?.skipHolder, options?.refreshHolder);
+    await this.#writeBuilt(box, built, signal);
+  }
+
+  async #writeBuilt(box: BoxRecord, built: EnvFileBuilt | undefined, signal?: AbortSignal): Promise<void> {
     if (built === undefined) throw new BoxError("unreachable", `${PRODUCT} could not work out the access of box ${box.name}, so it wrote no access file there.`);
     const transport = (await this.#backend(box).transports(box.guest!, box.kind)).command;
     if (!transport) throw new BoxError("unsupported", `${PRODUCT} cannot run commands in box ${box.name}: its kind has no command transport.`);
+    await this.clearEnvFileStamp(box.id);
     const result = await transport.run(accessFileRewrite(box.capabilities.os, built.env), { timeoutMs: 30_000, signal, maxOutputBytes: 4096 });
     if (result.exitCode !== 0) throw new BoxError("unreachable", `Writing the access file of box ${box.name} failed: ${result.stderr.trim() || `exit code ${result.exitCode}`}.`);
     if (built.known) await this.#recordEnvFileStamp(box, this.#deps.accessNames ? built.names : [], this.#deps.accessNames ? built.allOf : [], this.#deps.accessNames ? built.project : undefined);
@@ -7009,6 +7048,46 @@ export class Boxes {
     }
   }
 
+  async #handedNames(before: BoxRecord, after: BoxRecord, stamp: string | undefined): Promise<{ readonly same: boolean; readonly held: boolean }> {
+    const [old, next] = await Promise.all([this.#stampNames(before), this.#stampNames(after)]);
+    const same = old.known && next.known && listedInEnvFile(old) === listedInEnvFile(next);
+    return { same, held: same && stamp === envFileStamp(before, old.names, old.allOf, old.project) };
+  }
+
+  async #giveNewHolderAccess(before: BoxRecord, after: BoxRecord, stamp: string | undefined): Promise<string | null> {
+    if (!this.#deps.accessNames || !isEnrolledReadyBox(after)) return null;
+    const given = (async (): Promise<string | null> => {
+      const { same, held } = await this.#handedNames(before, after, stamp);
+      let built: EnvFileBuilt | undefined;
+      try {
+        built = await this.#envFileBuilt(after, Symbol());
+        await this.#writeBuilt(after, built);
+      } catch (error) {
+        this.#deps.logError("update the env file", error);
+        await this.#dropEnvFile(after, built?.env, same);
+        return same ? null : sentence(describeError(error, "Writing its env file"));
+      }
+      if (!held) await this.#deps.awaitAccess?.(after);
+      return null;
+    })().catch((error) => {
+      this.#deps.logError("update the env file", error);
+      return null;
+    });
+    this.#waitFor(after.id, given.then(() => {}));
+    return given;
+  }
+
+  async #dropEnvFile(box: BoxRecord, wanted: string | undefined, sameNames: boolean): Promise<void> {
+    try {
+      await this.clearEnvFileStamp(box.id);
+      if (wanted === undefined && sameNames) return;
+      const transport = (await this.#backend(box).transports(box.guest!, box.kind)).command;
+      await transport?.run(accessFileRemoval(box.capabilities.os, wanted), { timeoutMs: 30_000, maxOutputBytes: 4096 });
+    } catch (error) {
+      this.#deps.logError("remove the old env file", error);
+    }
+  }
+
   async refreshEnvFiles(signal?: AbortSignal): Promise<void> {
     await this.#refreshEnvFiles(signal);
   }
@@ -7029,7 +7108,7 @@ export class Boxes {
         }).catch((error) => this.#deps.logError("update the env file", error));
         continue;
       }
-      if (this.#deps.refreshHolder && box.threadId !== SPARES && (info.names.length > 0 || info.allOf.length > 0)) {
+      if (this.#deps.refreshHolder && box.threadId !== SPARES) {
         holderRefreshes.push(this.#deps.refreshHolder(box, info, { fresh }).catch((error) => this.#deps.logError("access holder", error)));
       }
     }
@@ -7091,7 +7170,7 @@ export class Boxes {
     fresh?: symbol,
     skipHolder?: boolean,
     refreshHolder?: boolean,
-  ): Promise<{ readonly env: string; readonly names: readonly string[]; readonly allOf: readonly (readonly string[])[]; readonly project?: AccessProject; readonly known: boolean } | undefined> {
+  ): Promise<EnvFileBuilt | undefined> {
     const variables: Record<string, string> = {
       BB_BOX_ID: box.id,
       BB_BOX_NAME: box.name,
@@ -7575,7 +7654,7 @@ export class Boxes {
     const kind = this.#offeredKinds(backend).find((candidate) => candidate.id === kindId);
     const answers = power === "stopped" ? false : await this.#answers(backend, guest, kindId, signal);
     const yours = owner.threadId === OPERATOR;
-    const projectId = yours ? null : ((await this.#deps.projectOf?.(owner.threadId).catch(() => null)) ?? null);
+    const projectId = ownedByThread(owner.threadId) ? ((await this.#deps.projectOf?.(owner.threadId)) ?? null) : null;
     // A thread's own box is BB's machine for the thread still, and must not
     // enrol as another (#127). When BB does not say, the guest waits for the next sweep.
     const machine = yours ? null : ((await this.#deps.machineOf?.(owner.boxId)) ?? null);

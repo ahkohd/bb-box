@@ -1177,6 +1177,10 @@ export class Enrolment {
     if (scriptMs !== null && sent !== undefined) phases.mark("env", Math.max(sent, phases.marks.get("accessed")! - scriptMs));
   }
 
+  async awaitAccess(box: BoxRecord): Promise<void> {
+    await this.#variables(box, "its new holder took it", this.#now());
+  }
+
   /**
    * Waits, once the machine connects, until the box's commands find a worker
    * of BB's daemon with the thread's variables, which BB starts a moment

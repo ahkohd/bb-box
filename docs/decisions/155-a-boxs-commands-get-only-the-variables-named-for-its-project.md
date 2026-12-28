@@ -1,6 +1,6 @@
 # 155: A box's commands get only the variables named for its project
 
-Status: accepted, 27 December 2026. Extends and partly supersedes [142](142-a-boxs-env-file-tracks-the-variable-names-bb-gives-it.md) and [143](143-the-access-holder-holds-only-fresh-listed-names-and-wins-over-workers.md).
+Status: superseded by [158](158-a-boxs-commands-get-every-variable-unless-a-person-chooses.md). Accepted, 27 December 2026. It extended and partly superseded [142](142-a-boxs-env-file-tracks-the-variable-names-bb-gives-it.md) and [143](143-the-access-holder-holds-only-fresh-listed-names-and-wins-over-workers.md).
 
 ## Context
 

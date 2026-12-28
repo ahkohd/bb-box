@@ -376,7 +376,7 @@ test("sweep rewrites boxes stamped with the old env-file format without a box_ru
 
   await world.boxes.sweep();
   assert.equal(world.errors.length, 1, "failed rewrite is logged");
-  assert.equal(await world.kv.get<string>(`env-file/${threadBox.id}`), formatTwoStamp(threadBox), "failed rewrite keeps old stamp");
+  assert.equal(await world.kv.get<string>(`env-file/${threadBox.id}`), undefined, "failed rewrite leaves no stamp");
   assert.notEqual(await world.kv.get<string>(`env-file/${borrowed.id}`), formatTwoStamp(borrowed), "borrowed box with old stamp is upgraded");
   const borrowedRun = spawnSync("sh", ["-c", `. '${borrowedEnvPath}' && printf %s "$FOO"`], { encoding: "utf8", env: { PATH: process.env.PATH } });
   assert.equal(borrowedRun.status, 0, borrowedRun.stderr);
@@ -426,7 +426,7 @@ test("sweep rewrites a Windows box stamped with the old env-file format and retr
   await world.boxes.sweep();
   assert.equal(recordedScripts.length, 1);
   assert.equal(recordedScripts[0]!.includes(READER_TYPE), true);
-  assert.equal(await world.kv.get<string>(`env-file/${windowsBox.id}`), formatTwoStamp(windowsBox), "failed Windows write keeps old stamp");
+  assert.equal(await world.kv.get<string>(`env-file/${windowsBox.id}`), undefined, "failed Windows write leaves no stamp");
 
   failWrite = false;
   world.errors.length = 0;

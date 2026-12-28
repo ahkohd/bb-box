@@ -2451,7 +2451,12 @@ test("the sweep keeps your machines, and restores a lost one to you under its na
 });
 
 test("the sweep keeps spares, restores a lost one as a spare, and releases those no kind keeps or no claim can take (032)", async () => {
-  const world = setup();
+  const world = setup({}, {
+    projectOf: async (threadId) => {
+      if (threadId === SPARES) throw new Error("Thread not found");
+      return null;
+    },
+  });
   world.general = { ...world.general, spares: { linux: 2 } };
   // BB knows no thread of that ID; the sweep never asks.
   world.threads.set(SPARES, "ended");
@@ -5243,4 +5248,26 @@ test("a thread already over its box limit is told how many boxes it has, the lim
   assert.equal(over.message, `This thread has 3 boxes, and the most allowed is 2: ${names}. Release 2 first.`);
   world.general = { ...world.general, perThreadLimit: 3 };
   assert.equal((await refusal(world.boxes.acquire({ threadId: THREAD, projectId: null, kind: "linux" }))).message, `This thread already has 3 boxes, the most allowed: ${names}. Release one first.`);
+});
+
+test("a lost record waits for the next sweep while BB cannot say its thread's project, and records it then", async () => {
+  let answers = false;
+  const world = setup({}, {
+    projectOf: async () => {
+      if (!answers) throw new Error("BB did not answer");
+      return "proj_alpha";
+    },
+  });
+  const box = await world.boxes.settled(await world.boxes.acquire({ threadId: THREAD, projectId: "proj_alpha", kind: "linux" }));
+  assert.ok(box);
+  for (const key of [...(await world.kv.list("box/")), ...(await world.kv.list("index/"))]) await world.kv.delete(key);
+  const boxes = world.restart();
+
+  await boxes.sweep();
+  assert.deepEqual(await boxes.all(), [], "no record without a project");
+  assert.ok(world.errors.includes("sweep: BB did not answer"));
+
+  answers = true;
+  assert.equal((await boxes.sweep()).adopted, 1);
+  assert.equal((await boxes.find(box.id))?.projectId, "proj_alpha");
 });

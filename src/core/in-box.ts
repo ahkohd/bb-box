@@ -282,13 +282,16 @@ const WINDOWS_EMIT =
  * file itself. One PowerShell start, about 155 ms, is the job's cost over a
  * command in the session (measured on 7 October 2026).
  */
-function windowsJob(job: JobOptions, script: string, timeoutMs: number | undefined): string {
+const JOB_ENV_STALE = "BB_BOX_ENV_STALE";
+
+function windowsJob(job: JobOptions, script: string, timeoutMs: number | undefined, envWritten: boolean): string {
   const file = Buffer.from(powershellCommand(script), "utf8").toString("base64");
   const jobs = "(Join-Path $HOME '.local\\state\\bb-box\\jobs')";
   // A path in the job's directory, in double quotes, for cmd's command line.
   const at = (name: string) => `$q+(Join-Path $bbJob '${name}')+$q`;
+  const staleFlag = envWritten ? `$(if($bbBoxStale){'set ${JOB_ENV_STALE}=1&'})+` : "";
   const run =
-    `$bbCl='cmd /d /v:on /s /c '+$q+$q+[Environment]::ProcessPath+$q+' -NoProfile -NonInteractive -ExecutionPolicy Bypass -File '+${at("script.ps1")}+` +
+    `$bbCl='cmd /d /v:on /s /c '+$q+${staleFlag}$q+[Environment]::ProcessPath+$q+' -NoProfile -NonInteractive -ExecutionPolicy Bypass -File '+${at("script.ps1")}+` +
     `' <'+${at("in")}+' >'+${at("out")}+' 2>'+${at("err")}+` +
     `' & echo !errorlevel!>'+${at("status.tmp")}+' & move /y '+${at("status.tmp")}+' '+${at("status")}+' >nul'+$q;`;
   const start = (command: string, what: string) =>
@@ -418,26 +421,30 @@ export function command(os: GuestOs, script: string, options: CommandOptions = {
     const write =
       options.env === undefined
         ? ""
-        : `New-Item -ItemType Directory -Force -Path (Split-Path $bbBoxEnv) | Out-Null; Set-Content -LiteralPath $bbBoxEnv -NoNewline -Value ${ps(options.env)}; `;
-    const env = "[Environment]::SetEnvironmentVariable('BB_THREAD_ID', $null); if (Test-Path -LiteralPath $bbBoxEnv) { . $bbBoxEnv }; ";
+        : `New-Item -ItemType Directory -Force -Path (Split-Path $bbBoxEnv) | Out-Null; Set-Content -LiteralPath $bbBoxEnv -NoNewline -Value ${ps(options.env)}; if (-not $? -and -not (${windowsEnvFileHolds("$bbBoxEnv", envDigest(options.env))})) { Remove-Item -LiteralPath $bbBoxEnv -Force -ErrorAction SilentlyContinue; $bbBoxStale = $true }; `;
+    const loads = (when: string) => `[Environment]::SetEnvironmentVariable('BB_THREAD_ID', $null); if (${when}) { . $bbBoxEnv }; `;
+    const env = loads("Test-Path -LiteralPath $bbBoxEnv");
+    const writtenEnv = write ? loads("-not $bbBoxStale -and (Test-Path -LiteralPath $bbBoxEnv)") : env;
+    const jobEnv = write ? loads(`-not $env:${JOB_ENV_STALE} -and (Test-Path -LiteralPath $bbBoxEnv)`) : env;
     const cd = options.cwd ? `Set-Location -LiteralPath ${ps(options.cwd)} -ErrorAction Stop; ` : "";
     if (options.session === "desktop") return `${write && file + write}${desktopScript(`${file}${env}${cd}${script}`, options.timeoutMs)}`;
     // A job's runner keeps the timeout itself, as it outlives this command (#414).
-    if (options.job) return `${file}${write}${windowsJob(options.job, `${file}${env}${cd}${script}`, options.timeoutMs)}`;
-    return `${windowsTimeout(options.timeoutMs)}${file}${write}${env}${cd}${script}`;
+    if (options.job) return `${file}${write}${windowsJob(options.job, `${file}${jobEnv}${cd}${script}`, options.timeoutMs, write !== "")}`;
+    return `${windowsTimeout(options.timeoutMs)}${file}${write}${writtenEnv}${cd}${script}`;
   }
   const file = `"$HOME/${envFile(os)}"`;
   const write =
     options.env === undefined
       ? ""
-      : `(umask 077 && mkdir -p "$HOME/${posix.dirname(envFile(os))}" && printf '%s' ${sh(options.env)} > ${file}.$$ && mv -f ${file}.$$ ${file}) 2>/dev/null; `;
-  const env = `unset BB_THREAD_ID; if [ -r ${file} ]; then . ${file}; fi; `;
+      : `bb_box_stale=; (umask 077 && mkdir -p "$HOME/${posix.dirname(envFile(os))}" && printf '%s' ${sh(options.env)} > ${file}.$$ && mv -f ${file}.$$ ${file}) 2>/dev/null || { rm -f ${file}.$$; ${unixAccessFileCheck(os, envDigest(options.env))} || { rm -f ${file}; bb_box_stale=1; }; } 2>/dev/null; `;
+  const written = write ? `[ -z "$bb_box_stale" ] && ` : "";
+  const env = `unset BB_THREAD_ID; if ${written}[ -r ${file} ]; then . ${file}; fi; ${write ? "unset bb_box_stale; " : ""}`;
   const cd = options.cwd ? `cd -- ${sh(options.cwd)} || exit 1; ` : "";
   if (os === "macos") {
     // Killing the local ssh leaves the command running in the box, as on Linux.
     const timed = options.timeoutMs === undefined ? script : macTimeout(script, options.timeoutMs);
     const run = options.job ? inJob(options.job, timed) : timed;
-    return LOADS_ENV + (options.session === "desktop" ? `${write}${macDesktop(`${env}${MAC_UNLOCK}${cd}${run}`)}` : `${write}${env}${MAC_UNLOCK}${cd}${run}`);
+    return LOADS_ENV + (options.session === "desktop" ? macDesktop(`${write}${env}${MAC_UNLOCK}${cd}${run}`) : `${write}${env}${MAC_UNLOCK}${cd}${run}`);
   }
   const desktop = options.session === "desktop" ? LINUX_DESKTOP : "";
   const job = (run: string) => (options.job ? inJob(options.job, run) : run);
@@ -459,8 +466,26 @@ function unixAccessFileCheck(os: "linux" | "macos", digest: string): string {
   return `[ "$(${sum} < "$HOME/${envFile(os)}" | cut -d' ' -f1)" = ${digest} ]`;
 }
 
+function envDigest(env: string): string {
+  return createHash("sha256").update(env).digest("hex");
+}
+
+function windowsEnvFileHolds(file: string, digest: string): string {
+  return `(Test-Path -LiteralPath ${file}) -and (Get-FileHash -Algorithm SHA256 -LiteralPath ${file}).Hash.ToLowerInvariant() -eq '${digest}'`;
+}
+
+export function accessFileRemoval(os: GuestOs, wanted?: string): string {
+  if (os === "windows") {
+    const file = `(Join-Path $HOME ${ps(envFile(os))})`;
+    const remove = `Remove-Item -LiteralPath ${file} -Force -ErrorAction SilentlyContinue`;
+    return wanted === undefined ? remove : `if (-not (${windowsEnvFileHolds(file, envDigest(wanted))})) { ${remove} }`;
+  }
+  const remove = `rm -f "$HOME/${envFile(os)}"`;
+  return wanted === undefined ? remove : `${unixAccessFileCheck(os, envDigest(wanted))} 2>/dev/null || ${remove}`;
+}
+
 export function accessFileRewrite(os: GuestOs, env: string): string {
-  const digest = createHash("sha256").update(env).digest("hex");
+  const digest = envDigest(env);
   const check = os === "windows" ? windowsAccessFileCheck(digest) : unixAccessFileCheck(os, digest);
   return command(os, check, { env });
 }

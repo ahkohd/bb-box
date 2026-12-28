@@ -332,7 +332,7 @@ const OPTION_TITLES: Readonly<Record<string, string>> = { boxes: "Boxes", variab
 
 const OPTION_DESCRIPTIONS: Readonly<Record<string, string>> = {
   boxes: "What a thread gets, how many, and what every box has.",
-  variables: "Which of BB's variables each project's boxes get in commands. Each switch saves at once.",
+  variables: "Which of BB's variables commands in boxes get. Each change saves at once.",
   images: "What new boxes start from: BB Box's standard images, and your projects' own.",
   snapshots: "How many snapshots a box holds, how full a host's storage may get, and what paid snapshots may cost.",
   devices: "iOS and Android devices in boxes.",

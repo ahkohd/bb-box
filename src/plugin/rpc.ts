@@ -567,7 +567,6 @@ export function registerRpc(bb: BbPluginApi, app: BbBox): void {
     },
     "config.migrated.remove": async () => ({ removed: await app.configuration.removeMigrated(), state: await app.configuration.state() }),
     "variables.state": (input) => app.variablesState(input?.fresh ? { fresh: true } : undefined),
-    "variables.dismissNotice": () => app.dismissVariablesNotice(),
     "docker.hosts": async (input) => {
       if (input?.recheck) app.dockerHosts.forget(input.recheck);
       return { hosts: await app.dockerHosts.list() };
