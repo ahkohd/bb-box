@@ -10,9 +10,10 @@ export function copyStdinToFile(targetExpr: string, bytes: number, stallMs: numb
     `$n=$rt.GetAwaiter().GetResult();if($n -le 0){$why='input ended after '+((${bytes})-$rem)+' of ${bytes} bytes';break};` +
     `$f.Write($buf,0,$n);$rem-=$n}`;
   const clean = cleanup ?? `Remove-Item -LiteralPath ${targetExpr} -Force -ErrorAction Ignore`;
+  const reason = "$e=$_.Exception;if($e.InnerException){$e=$e.InnerException};$why=$e.Message.TrimEnd('.')";
   return (
-    `$f=[IO.File]::Create(${targetExpr});$in=[Console]::OpenStandardInput();$buf=New-Object byte[] 65536;$why=$null;` +
-    `try{${loop}}catch{$why=$_.Exception.Message.TrimEnd('.')}finally{$f.Close()};` +
+    `$f=$null;$in=[Console]::OpenStandardInput();$buf=New-Object byte[] 65536;$why=$null;` +
+    `try{$f=[IO.File]::Create(${targetExpr});${loop};if(-not $why){$f.Flush()}}catch{${reason}}finally{if($f){try{$f.Close()}catch{if(-not $why){${reason}}}}};` +
     `if($why){${clean};[Console]::Error.WriteLine('${errorPrefix}'+$why+'.');[Console]::Error.Flush();[Environment]::Exit(1)}`
   );
 }

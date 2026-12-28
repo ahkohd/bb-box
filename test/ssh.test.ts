@@ -7,7 +7,7 @@ import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { boxFileSum, BOX_FILE_SUM_TIMEOUT_MS, writePart } from "../src/core/copy.ts";
-import { readFileScript, readFileSummedScript, scriptText, splitSummedRead, stageCommand, stagedCommand, writeFileScript, writeFileSummedScript, writePartScript } from "../src/transports/powershell.ts";
+import { readFileScript, readFileSummedScript, scriptText, splitSummedRead, stageCommand, stagedCommand, stagedName, writeFileScript, writeFileSummedScript, writePartScript } from "../src/transports/powershell.ts";
 import { CommandLine, EndMark, READ_STALL_MS, READ_TIMEOUT_MS, endMarked } from "../src/transports/process.ts";
 import { waitUntilAnswers } from "../src/transports/ready.ts";
 import { openRoute } from "../src/transports/route.ts";
@@ -1596,7 +1596,7 @@ test("Windows staging and file-write scripts read an exact byte count with a per
     assert.match(script, /\$rem=1234;/);
     assert.match(script, /\$in\.ReadAsync\(\$buf,0,\[Math\]::Min\(\$buf\.Length,\$rem\)\)/);
     assert.match(script, /\$rt\.Wait\((?:30000|45000)\)/);
-    assert.match(script, /catch\{\$why=\$_\.Exception\.Message\.TrimEnd\('\.'\)\}finally\{\$f\.Close\(\)\};/);
+    assert.match(script, /if\(-not \$why\)\{\$f\.Flush\(\)\}\}catch\{\$e=\$_\.Exception;if\(\$e\.InnerException\)\{\$e=\$e\.InnerException\};\$why=\$e\.Message\.TrimEnd\('\.'\)\}finally\{if\(\$f\)\{try\{\$f\.Close\(\)\}catch\{if\(-not \$why\)\{\$e=\$_\.Exception;if\(\$e\.InnerException\)\{\$e=\$e\.InnerException\};\$why=\$e\.Message\.TrimEnd\('\.'\)\}\}\}\};/);
     assert.match(script, /Remove-Item -LiteralPath \$p -Force -ErrorAction Ignore/);
     assert.match(script, /\[Environment\]::Exit\(1\)/);
   }
@@ -1938,4 +1938,49 @@ test("failed, refused, timed-out, killed or cancelled staged commands remove the
   assert.deepEqual(stagedFiles(), []);
 
   await ssh.dispose();
+});
+
+test("a staged command whose final flush or close fails deletes the partial file and exits non-zero before pruning", async () => {
+  const pwsh = spawnSync("pwsh", ["-NoProfile", "-Command", "exit 0"], { encoding: "utf8" });
+  const prlimit = spawnSync("prlimit", ["--version"], { encoding: "utf8" });
+  if (pwsh.error || pwsh.status !== 0 || prlimit.error || prlimit.status !== 0) return;
+
+  const dir = tempDir("stage-flush-quota");
+  const sample = join(dir, "sample.txt");
+  writeFileSync(sample, "previous");
+  const name = stagedName();
+  const stagedPath = join(dir, name);
+  const basePrefix = "Clear-Content -LiteralPath (Join-Path ([IO.Path]::GetTempPath()) 'sample.txt');Write-Output first;";
+  const prefix = basePrefix + " ".repeat(24_576 - basePrefix.length);
+  const suffix = scriptText("Add-Content -LiteralPath (Join-Path ([IO.Path]::GetTempPath()) 'sample.txt') -Value replacement;Write-Output second;exit 7");
+  const fullBytes = Buffer.byteLength(prefix) + Buffer.byteLength(suffix);
+  const cmd = stageCommand(name, fullBytes);
+
+  const child = spawn("sh", ["-c", 'trap "" XFSZ; exec pwsh -NoProfile -NonInteractive -Command "$1"', "_", cmd], {
+    env: { ...process.env, TMPDIR: dir },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  let stderr = "";
+  child.stderr.on("data", (chunk) => {
+    stderr += chunk.toString();
+  });
+  child.stdin.write(prefix);
+  const deadline = Date.now() + 15_000;
+  while (Date.now() < deadline) {
+    if (existsSync(stagedPath) && statSync(stagedPath).size >= 24_576) break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.equal(statSync(stagedPath).size, 24_576);
+  const limited = spawnSync("prlimit", [`--pid=${child.pid}`, "--fsize=24576:24576"], { encoding: "utf8" });
+  assert.equal(limited.status, 0, limited.stderr);
+  child.stdin.write(suffix);
+  const exitCode = await new Promise<number | null>((resolve) => {
+    child.on("exit", (code) => resolve(code));
+  });
+  child.stdin.destroy();
+
+  assert.equal(exitCode, 1);
+  assert.match(stderr, /bb-box: the command did not run: .+/);
+  assert.equal(existsSync(stagedPath), false);
+  assert.equal(readFileSync(sample, "utf8"), "previous");
 });

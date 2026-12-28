@@ -1323,7 +1323,7 @@ test("a Windows job stays under the command limit with 20 variable names, 50 fin
     job: { id: "0123456789ab", forget: [], prune: true },
     stdinBytes: 1234,
   });
-  assert.match(jobWithStdin, /\$bbIn=Join-Path \$bbJobs '0123456789ab\.in';\$f=\[IO\.File\]::Create\(\$bbIn\);/);
+  assert.match(jobWithStdin, /\$bbIn=Join-Path \$bbJobs '0123456789ab\.in';\$f=\$null;.*try\{\$f=\[IO\.File\]::Create\(\$bbIn\);/);
   assert.match(jobWithStdin, /\$rem=1234;/);
   assert.match(jobWithStdin, /\$in\.ReadAsync\(\$buf,0,\[Math\]::Min\(\$buf\.Length,\$rem\)\)/);
   assert.match(jobWithStdin, /bb-box: the command did not run: /);
