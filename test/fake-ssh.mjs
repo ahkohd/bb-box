@@ -148,7 +148,7 @@ if (existsSync(join(root, "windows", host))) {
   const tmp = join(home, "tmp");
   mkdirSync(tmp, { recursive: true });
   const stage = /GetTempPath\(\)\) '([^']+)';(?:\$f=.*\$rem=(\d+);|\[IO\.File\]::WriteAllBytes\(\$p,\[byte\[\]\]@\(\)\))/.exec(command);
-  const staged = /GetTempPath\(\)\) '([^']+)';\$s=/.exec(command);
+  const staged = /GetTempPath\(\)\) '([^']+)';(?:try\{)?\$s=/.exec(command);
   const encoded = /FromBase64String\('([A-Za-z0-9+/=]*)'\)/.exec(command);
   if (stage) {
     const stageOverride = join(root, "stage-override", host);

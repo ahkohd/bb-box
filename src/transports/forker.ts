@@ -101,6 +101,7 @@ class ForkedChild extends EventEmitter implements ChildLike {
   readonly #id: number;
   readonly #helper: Helper;
   readonly argv: readonly string[];
+  #closed = false;
 
   constructor(id: number, helper: Helper, argv: readonly string[]) {
     super();
@@ -154,6 +155,8 @@ class ForkedChild extends EventEmitter implements ChildLike {
         this.emit("exit", message.code, message.signal);
         return;
       case "close":
+        if (this.#closed) return;
+        this.#closed = true;
         this.stdout.end();
         this.stderr.end();
         this.emit("close", message.code, message.signal);
@@ -163,13 +166,15 @@ class ForkedChild extends EventEmitter implements ChildLike {
 
   /** The helper ended: the child is gone with it. */
   lost(): void {
-    if (this.exitCode !== null || this.signalCode !== null) return;
-    this.signalCode = "SIGKILL";
+    if (this.#closed) return;
+    this.#closed = true;
+    const exited = this.exitCode !== null || this.signalCode !== null;
+    if (!exited) this.signalCode = "SIGKILL";
     this.stdin.destroy();
-    this.emit("exit", null, "SIGKILL");
+    if (!exited) this.emit("exit", null, "SIGKILL");
     this.stdout.end();
     this.stderr.end();
-    this.emit("close", null, "SIGKILL");
+    this.emit("close", this.exitCode, this.signalCode);
   }
 }
 

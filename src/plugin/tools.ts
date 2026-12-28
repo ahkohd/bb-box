@@ -979,7 +979,7 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
     },
   });
 
-  /** A command still running when box_run stopped waiting (#486): it goes on as a job, with its output so far, or errors if the box has no such job or does not answer. */
+  /** After box_run stops waiting (#486): checks the job, or errors when missing or silent. */
   const detached = async (owner: string, box: BoxRecord, job: string, signal: AbortSignal): Promise<PluginAgentToolResult> => {
     const waited = Math.round(runWaitMs / 1000);
     let so: Awaited<ReturnType<typeof boxes.job>>;

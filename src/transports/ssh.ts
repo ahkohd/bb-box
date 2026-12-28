@@ -207,8 +207,13 @@ const SHARE_RETRY_MS = 5_000;
 const SHARE_START_TIMEOUT_MS = 15_000;
 export const STAGE_TIMEOUT_MS = 60_000;
 const STAGING_PREFIX = /^bb-box:\s*the command did not run:\s*/i;
+const STAGING_LINK_FAULT = /(?:no input arrived within \d+ s|input ended after \d+ of \d+ bytes)/i;
 const DIRECT_ONLY_SHARE_ARGS: readonly string[] = ["-o", "ControlMaster=no", "-o", "ControlPath=none"];
 const REMOVAL_RACING_SOCKETS = { recursive: true, force: true, maxRetries: 10, retryDelay: 50 } as const;
+
+function stagingRetiresShared(result: RunResult): boolean {
+  return result.timedOut || result.exitCode === 255 || result.exitCode === null || STAGING_LINK_FAULT.test(result.stderr);
+}
 
 function stdinByteLength(stdin: string | Uint8Array | undefined): number {
   if (stdin === undefined) return 0;
@@ -741,8 +746,8 @@ export class Ssh {
 
   /**
    * The command that runs a PowerShell script. One too long for Windows'
-   * command line is first written to a file in the box, over stdin; when
-   * that fails, it throws an SshError stating that the command did not run.
+   * command line is first written to a file in the box, over stdin; a
+   * failed staging throws SshError.
    */
   async #powershell(access: SshAccess, script: string, options: { timeoutMs?: number; signal?: AbortSignal }): Promise<string> {
     const command = powershellCommand(script);
@@ -762,9 +767,8 @@ export class Ssh {
         if (direct) this.#recordDirectResult(access, result.exitCode, result.stderr, false);
         return result;
       },
-      (result) => result.exitCode !== 0 || result.timedOut,
+      stagingRetiresShared,
     );
-    if (staged.exitCode === 0) return stagedCommand(name, detach);
     if (staged.timedOut) {
       throw new SshError(`The command did not run: sending its text to the box timed out after ${Math.max(1, Math.round(timeoutMs / 1000))} s.`, {
         kind: "timed_out",
@@ -772,6 +776,7 @@ export class Ssh {
         stderr: staged.stderr,
       });
     }
+    if (staged.exitCode === 0) return stagedCommand(name, detach);
     const detail = staged.stderr.trim().replace(STAGING_PREFIX, "").split("\n").slice(-3).join(" ").slice(0, 400);
     const reason = detail || `staging exited with ${staged.exitCode}.`;
     throw new SshError(`The command did not run: ${reason}`, {

@@ -1596,6 +1596,7 @@ test("Windows staging and file-write scripts read an exact byte count with a per
     assert.match(script, /\$rem=1234;/);
     assert.match(script, /\$in\.ReadAsync\(\$buf,0,\[Math\]::Min\(\$buf\.Length,\$rem\)\)/);
     assert.match(script, /\$rt\.Wait\((?:30000|45000)\)/);
+    assert.match(script, /catch\{\$why=\$_\.Exception\.Message\.TrimEnd\('\.'\)\}finally\{\$f\.Close\(\)\};/);
     assert.match(script, /Remove-Item -LiteralPath \$p -Force -ErrorAction Ignore/);
     assert.match(script, /\[Environment\]::Exit\(1\)/);
   }
@@ -1610,7 +1611,12 @@ test("Windows staging and file-write scripts read an exact byte count with a per
   const partScript = writePartScript("stream.bin");
   assert.match(partScript, /\[Console\]::OpenStandardInput\(\)\.CopyTo\(\$f\)/);
   assert.doesNotMatch(partScript, /ReadAsync/);
-  assert.doesNotMatch(stagedCommand("bb-box-1.ps1", false), /function Start-Detached/);
+  const stagedNoDetach = stagedCommand("bb-box-1.ps1", false);
+  assert.match(
+    stagedNoDetach,
+    /try\{\$s=\[IO\.File\]::ReadAllText\(\$p,\[Text\.Encoding\]::UTF8\)\}catch\{\[Console\]::Error\.WriteLine\('bb-box: the command did not run: '\+\$_\.Exception\.Message\);exit 1\};/,
+  );
+  assert.doesNotMatch(stagedNoDetach, /function Start-Detached/);
   assert.match(stagedCommand("bb-box-1.ps1", true), /function Start-Detached/);
 });
 
@@ -1769,5 +1775,39 @@ test("a failed or timed-out Windows staging reports that the command did not run
   assert.equal(afterTimeout.exitCode, 0);
   const thirdControl = log().filter((entry) => !entry.control).at(-1)!.args.find((arg) => arg.startsWith("ControlPath="));
   assert.ok(thirdControl && thirdControl !== nextControl);
+
+  writeFileSync(overridePath, "#!/bin/sh\n(sleep 2) &\nexit 0\n", { mode: 0o755 });
+  const beforeTimedZero = log().filter((entry) => !entry.control).length;
+  await assert.rejects(
+    ssh.run(target, `: ${"x".repeat(40_000)}`, { timeoutMs: 250 }, "windows"),
+    (error: unknown) => error instanceof SshError && /The command did not run: sending its text to the box timed out after 1 s\./.test(error.message),
+  );
+  const timedZeroEntries = log().filter((entry) => !entry.control).slice(beforeTimedZero);
+  assert.equal(timedZeroEntries.length, 1, "a staging that timed out after exit 0 must not run the staged script");
+
+  const afterTimedZero = await ssh.run(target, "echo fresh-3", { timeoutMs: 5_000 }, "windows");
+  assert.equal(afterTimedZero.exitCode, 0);
+  const fourthControl = log().filter((entry) => !entry.control).at(-1)!.args.find((arg) => arg.startsWith("ControlPath="));
+  assert.ok(fourthControl && fourthControl !== thirdControl);
+
+  writeFileSync(overridePath, "#!/bin/sh\necho 'bb-box: the command did not run: There is not enough space on the disk.' >&2\nexit 1\n", { mode: 0o755 });
+  await assert.rejects(
+    ssh.run(target, `: ${"x".repeat(40_000)}`, { timeoutMs: 5_000 }, "windows"),
+    (error: unknown) => error instanceof SshError && error.message === "The command did not run: There is not enough space on the disk.",
+  );
+  const afterDiskFull = await ssh.run(target, "echo fresh-4", { timeoutMs: 5_000 }, "windows");
+  assert.equal(afterDiskFull.exitCode, 0);
+  const afterDiskFullControl = log().filter((entry) => !entry.control).at(-1)!.args.find((arg) => arg.startsWith("ControlPath="));
+  assert.equal(afterDiskFullControl, fourthControl, "a full disk in the box keeps the shared connection");
+
+  writeFileSync(overridePath, "#!/bin/sh\necho 'bb-box: the command did not run: input ended after 100 of 40000 bytes.' >&2\nexit 1\n", { mode: 0o755 });
+  await assert.rejects(
+    ssh.run(target, `: ${"x".repeat(40_000)}`, { timeoutMs: 5_000 }, "windows"),
+    (error: unknown) => error instanceof SshError && error.message === "The command did not run: input ended after 100 of 40000 bytes.",
+  );
+  const afterShortRead = await ssh.run(target, "echo fresh-5", { timeoutMs: 5_000 }, "windows");
+  assert.equal(afterShortRead.exitCode, 0);
+  const fifthControl = log().filter((entry) => !entry.control).at(-1)!.args.find((arg) => arg.startsWith("ControlPath="));
+  assert.ok(fifthControl && fifthControl !== fourthControl, "a short read retires the shared connection");
   await ssh.dispose();
 });

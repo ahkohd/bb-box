@@ -179,3 +179,23 @@ test("keepStdinOpen holds stdin open until exit and closes it on timeout or abor
     else process.env.BB_BOX_DIRECT_SPAWN = previous;
   }
 });
+
+test("a helper child that exited before closing still settles with its own exit status when the helper stops", async () => {
+  const child = startChild("sh", ["-c", "(sleep 1) & exit 7"], { site: "test" });
+  child.stdin.end();
+  const exited = await new Promise<[number | null, string | null]>((resolve) => child.once("exit", (code, signal) => resolve([code, signal])));
+  assert.deepEqual(exited, [7, null]);
+  let closed: [number | null, string | null] | null = null;
+  const settling = new Promise<[number | null, string | null]>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("close never fired")), 1_500);
+    child.once("close", (code, signal) => {
+      clearTimeout(timer);
+      closed = [code, signal];
+      resolve(closed);
+    });
+  });
+  stopForker();
+  assert.deepEqual(await settling, [7, null]);
+  assert.equal(child.exitCode, 7);
+  assert.equal(child.signalCode, null);
+});

@@ -133,7 +133,7 @@ function copyStdinToFile(targetVar: string, bytes: number, stallMs: number, erro
     `$f.Write($buf,0,$n);$rem-=$n}`;
   return (
     `$f=[IO.File]::Create(${targetVar});$in=[Console]::OpenStandardInput();$buf=New-Object byte[] 65536;$why=$null;` +
-    `try{${loop}}finally{$f.Close()};` +
+    `try{${loop}}catch{$why=$_.Exception.Message.TrimEnd('.')}finally{$f.Close()};` +
     `if($why){Remove-Item -LiteralPath ${targetVar} -Force -ErrorAction Ignore;[Console]::Error.WriteLine('${errorPrefix}'+$why+'.');[Console]::Error.Flush();[Environment]::Exit(1)}`
   );
 }
@@ -145,7 +145,11 @@ export function stageCommand(name: string, bytes: number, stallMs: number = STAG
 
 /** Reads the staged script `name`, deletes it and runs it. */
 export function stagedCommand(name: string, detach = true): string {
-  return `${stagedPath(name)}$s=[IO.File]::ReadAllText($p,[Text.Encoding]::UTF8);Remove-Item -LiteralPath $p;${block("$s", detach)}`;
+  return (
+    `${stagedPath(name)}` +
+    `try{$s=[IO.File]::ReadAllText($p,[Text.Encoding]::UTF8)}catch{[Console]::Error.WriteLine('bb-box: the command did not run: '+$_.Exception.Message);exit 1};` +
+    `Remove-Item -LiteralPath $p -ErrorAction Ignore;${block("$s", detach)}`
+  );
 }
 
 function literal(value: string): string {
