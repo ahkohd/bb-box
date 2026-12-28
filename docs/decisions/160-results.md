@@ -31,6 +31,23 @@ Measured on 28 December 2026 from a Linux client (OpenSSH 9.6p1, Node 24.21) to 
 
 Forced non-arrival (`stageCommand` expecting 14,000 B with 3 s progress stall timeout, 100 B sent and stdin held open): exited 1 in 3,519 ms with `bb-box: the command did not run: no input arrived within 3 s.`. Across all 1,021 after-fix runs plus the forced non-arrival run, 0 staged `.ps1` files and 0 PowerShell processes stayed behind.
 
+## Shared-connection stdin jobs and staged file cleanup
+
+Measured on 28 December 2026 on a second Windows 11 10.0.26300 VM (4 cores, 8 GiB, PowerShell 7.6.6, `OpenSSH_for_Windows_9.5p2`) comparing `main` (`efc5cc72`) against this decision with jobs, desktop commands and panel file saves back on the shared connection (`stdinExact: true`).
+
+20 Windows jobs together with non-ASCII UTF-8 stdin of 0, 4,096, 4,097 and 14,000 bytes (40 of each, 160 jobs total) beside 4 fast `exit 0` siblings per batch (32 siblings; 24 concurrent commands per batch):
+
+| Build | 0 B hung (exit 255) | 4,096 B hung (exit 255) | 4,097 B hung (exit 255) | 14,000 B hung (exit 255) | Total jobs hung (exit 255) | Fast siblings refused | Waiting PowerShell left |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `main` (`efc5cc72`) | 0 (0) | 0 (0) | 3 (3) | 0 (4) | 3 (7 of 160) | 14 of 32 | 3 |
+| After (`stdinExact: true`) | 0 (0) | 0 (0) | 0 (3) | 0 (2) | 0 (5 of 160) | 6 of 32 | 0 |
+
+Every non-refused job on the branch returned the exact byte count and SHA-256 (155 of 155). Desktop commands with 14,000 B non-ASCII stdin (5 together on the shared connection): 5 of 5 exact byte count and SHA-256. Box panel file saves (`writeScript`) with 14,000 B non-ASCII stdin (5 together on the shared connection): 5 of 5 exact byte count and SHA-256.
+
+- Forced stalled stdin on a Windows job (14,000 B expected, 1 B sent with stdin held open): threw `SshError: The command did not run: no input arrived within 30 s.` after 30.5 s, leaving neither the job directory nor the temporary `.in` file behind.
+- 40 long (33,000-char) staged commands together across 4 batches (160 commands): 117 ok, 43 refused (exit 255), 0 hung, 0 other errors, and 0 leftover `bb-box-*.ps1` files in the temp folder.
+- 10-minute staged file prune (`PRUNE_STAGED`): one staged command removed a 15-minute-old `bb-box-<16 hex>.ps1` file while keeping a fresh `bb-box-<16 hex>.ps1` file and a 15-minute-old non-matching `bb-box-keep.ps1` file.
+
 ## Windows job command length (no gzip)
 
 Measured with realistic variable names (`SAMPLE_SERVICE_API_TOKEN_01..20`), 4 box env vars and `BB_THREAD_ID`, and a 15-char script (before) or empty script (after). "Max script" is the longest ASCII script that fits within 32,000 characters without staging.

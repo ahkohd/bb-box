@@ -27,7 +27,7 @@ import { inSlot } from "../src/core/device-host.ts";
 import { devicePaths } from "../src/device/paths.ts";
 import { DeviceServer } from "../src/device/server.ts";
 import { TestDriver } from "../src/device/test-driver.ts";
-import { LEFT_TO_STREAM_SERVER, type BoxPointer } from "../src/transports/types.ts";
+import { LEFT_TO_STREAM_SERVER, TransportError, type BoxPointer } from "../src/transports/types.ts";
 import { BoxError, COLLECT_AFTER_MS, OPERATOR, SPARES, type BoxRecord } from "../src/core/boxes.ts";
 import { recordSeen } from "../src/core/box-stats.ts";
 import { ACCESS_CHECK_EXITS } from "../src/core/in-box.ts";
@@ -44,7 +44,7 @@ import { FILES_FROM_PANEL } from "../src/plugin/box-fs.ts";
 import { setup, type SetupOptions } from "../src/plugin/setup.ts";
 import { heldWords } from "../src/plugin/turn-hold.ts";
 import { BOX_FILE_SUM_TIMEOUT_MS } from "../src/core/copy.ts";
-import { boxPath, COPY_SMALL_SUM_TIMEOUT_MS, ownProcessHint, workspacePath } from "../src/plugin/tools.ts";
+import { boxPath, COPY_SMALL_SUM_TIMEOUT_MS, DETACHED_JOB_CHECK_MS, ownProcessHint, RUN_WAIT_MS, workspacePath } from "../src/plugin/tools.ts";
 import { experimental_createHostEntryHarness } from "@get-bb/plugin-sdk/testing/host";
 import { hostEntry } from "../src/host/entry.ts";
 import { PAUSED, RETURNED } from "../src/core/computer.ts";
@@ -980,6 +980,138 @@ test("box_run surfaces a failed Windows staging SshError as what it is for both 
   const resetStatus = text(await timeoutPlugin.tool("box_status", { box: timeoutBox }));
   assert.match(resetStatus, /State: ready/);
   assert.doesNotMatch(resetStatus, /does not answer|unreachable/i);
+});
+
+test("box_run on a silent link bounds the post-270 s job check well before BB's 300 s limit, also when the link drops just before 270 s", async (t) => {
+  const silentPlugin = await start({ "fake-enabled": true, "enrol-boxes": false }, { kinds: [FAKE_WINDOWS_KIND], shell: FAKE_PWSH });
+  t.after(async () => {
+    t.mock.timers.reset();
+    await silentPlugin.harness.lifecycle.dispose();
+  });
+  const boxName = /Box (\S+) \(/.exec(text(await silentPlugin.tool("box_acquire", { kind: "windows" })))![1]!;
+  const silentOrig = silentPlugin.world.backend!.transports.bind(silentPlugin.world.backend!);
+  const calls: Array<{ timeoutMs: number | undefined; aborted: boolean }> = [];
+  let mode: "silent" | "cut-before-270" = "silent";
+  let powerCalls = 0;
+  let onCall: (() => void) | null = null;
+  let onPower: (() => void) | null = null;
+  const nextCall = () => new Promise<void>((resolve) => {
+    onCall = resolve;
+  });
+  const nextPower = () => new Promise<void>((resolve) => {
+    onPower = resolve;
+  });
+  const backend: Backend = silentPlugin.world.backend!;
+  const origPower = backend.power.bind(backend);
+  backend.power = async (guest, signal) => {
+    powerCalls += 1;
+    onPower?.();
+    onPower = null;
+    if (mode !== "cut-before-270") return origPower(guest, signal);
+    return new Promise((_resolve, reject) => {
+      if (signal?.aborted) reject(signal.reason);
+      signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+    });
+  };
+  silentPlugin.world.backend!.transports = async (guest, kind) => {
+    const base = await silentOrig(guest, kind);
+    return {
+      ...base,
+      command: {
+        ...base.command!,
+        run: async (_script, options = {}) => {
+          const entry = { timeoutMs: options.timeoutMs, aborted: false };
+          calls.push(entry);
+          const callIndex = calls.length;
+          onCall?.();
+          onCall = null;
+          return new Promise((resolve, reject) => {
+            const onAbort = () => {
+              entry.aborted = true;
+              reject(options.signal!.reason);
+            };
+            if (options.signal?.aborted) {
+              onAbort();
+              return;
+            }
+            options.signal?.addEventListener("abort", onAbort, { once: true });
+            if (mode === "cut-before-270" && callIndex === 1) {
+              setTimeout(() => {
+                options.signal?.removeEventListener("abort", onAbort);
+                reject(new TransportError("unreachable", "The box did not answer on SSH."));
+              }, RUN_WAIT_MS - 2_000);
+              return;
+            }
+            if (options.timeoutMs !== undefined) {
+              setTimeout(() => {
+                options.signal?.removeEventListener("abort", onAbort);
+                resolve({ exitCode: null, stdout: "", stderr: "", timedOut: true, durationMs: options.timeoutMs!, truncated: false });
+              }, options.timeoutMs);
+            }
+          });
+        },
+      },
+    };
+  };
+
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
+
+  let settledAt: number | null = null;
+  let answer: PluginAgentToolResult | null = null;
+  const startedFirst = nextCall();
+  const firstRun = silentPlugin.tool("box_run", { box: boxName, command: "Start-Sleep 600", timeout_seconds: 600 }).then((result) => {
+    settledAt = Date.now() - 1_000_000;
+    answer = result;
+    return result;
+  });
+  await startedFirst;
+  const startedJobCheck = nextCall();
+  t.mock.timers.tick(RUN_WAIT_MS);
+  await startedJobCheck;
+  assert.equal(settledAt, null);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1]!.timeoutMs, DETACHED_JOB_CHECK_MS);
+  t.mock.timers.tick(DETACHED_JOB_CHECK_MS - 1);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(settledAt, null);
+  t.mock.timers.tick(1);
+  await firstRun;
+  assert.equal(settledAt, RUN_WAIT_MS + DETACHED_JOB_CHECK_MS);
+  assert.ok(settledAt! < 290_000, `settled at ${settledAt} ms`);
+  assert.equal(calls[1]!.aborted, true);
+  assert.equal(isError(answer!), true, text(answer!));
+  assert.match(text(answer!), /^Box \S+ did not answer after 270 s, so BB Box does not know whether the command still runs there as job [0-9a-f]{12}\./);
+
+  calls.length = 0;
+  powerCalls = 0;
+  mode = "cut-before-270";
+  const secondStart = Date.now();
+  settledAt = null;
+  answer = null;
+  const startedSecond = nextCall();
+  const secondRun = silentPlugin.tool("box_run", { box: boxName, command: "Start-Sleep 600", timeout_seconds: 600 }).then((result) => {
+    settledAt = Date.now() - secondStart;
+    answer = result;
+    return result;
+  });
+  await startedSecond;
+  const startedPower = nextPower();
+  t.mock.timers.tick(RUN_WAIT_MS - 2_000);
+  await startedPower;
+  assert.equal(powerCalls, 1);
+  assert.equal(settledAt, null);
+  const startedSecondJobCheck = nextCall();
+  t.mock.timers.tick(2_000);
+  await startedSecondJobCheck;
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1]!.timeoutMs, DETACHED_JOB_CHECK_MS);
+  t.mock.timers.tick(DETACHED_JOB_CHECK_MS);
+  await secondRun;
+  assert.equal(settledAt, RUN_WAIT_MS + DETACHED_JOB_CHECK_MS);
+  assert.ok(settledAt! < 290_000, `settled at ${settledAt} ms`);
+  assert.equal(isError(answer!), true, text(answer!));
+  assert.match(text(answer!), /^Box \S+ did not answer after 270 s, so BB Box does not know whether the command still runs there as job [0-9a-f]{12}\./);
+  t.mock.timers.reset();
 });
 
 test("a command whose box stops answering as BB Box stops for a deploy, as a Docker box on a BB machine does when BB stops the relay first, names its job (#415)", async (t) => {

@@ -148,17 +148,27 @@ if (existsSync(join(root, "windows", host))) {
   const tmp = join(home, "tmp");
   mkdirSync(tmp, { recursive: true });
   const stage = /GetTempPath\(\)\) '([^']+)';(?:\$f=.*\$rem=(\d+);|\[IO\.File\]::WriteAllBytes\(\$p,\[byte\[\]\]@\(\)\))/.exec(command);
+  const removeStaged = /GetTempPath\(\)\) '([^']+)';Remove-Item -LiteralPath \$p -Force -ErrorAction Ignore$/.exec(command);
   const staged = /GetTempPath\(\)\) '([^']+)';(?:try\{)?\$s=/.exec(command);
   const encoded = /FromBase64String\('([A-Za-z0-9+/=]*)'\)/.exec(command);
+  if (removeStaged) {
+    rmSync(join(tmp, removeStaged[1]), { force: true });
+    process.exit(0);
+  }
   if (stage) {
     const stageOverride = join(root, "stage-override", host);
     if (existsSync(stageOverride)) {
       const override = spawnSync("sh", [stageOverride, stage[1], stage[2] ?? "0"], { cwd: home, stdio: "inherit" });
+      if (override.signal) process.kill(process.pid, override.signal);
       process.exit(override.status ?? 1);
     }
     const bytes = stage[2] === undefined ? 0 : Number(stage[2]);
     writeFileSync(join(tmp, stage[1]), readExactStdin(bytes));
     process.exit(0);
+  }
+  if (staged && existsSync(join(root, "staged-refuse", host))) {
+    rmSync(join(root, "staged-refuse", host), { force: true });
+    refuse();
   }
   const text = staged ? readFileSync(join(tmp, staged[1]), "utf8") : encoded ? Buffer.from(encoded[1], "base64").toString("utf8") : command;
   if (staged) rmSync(join(tmp, staged[1]));

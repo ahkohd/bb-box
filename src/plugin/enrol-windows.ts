@@ -72,8 +72,10 @@ exit $LASTEXITCODE
 
 /** Runs BB's `windowsCommand` in the box user's desktop session (WINDOWS_COMMAND_SCRIPT). */
 export function runWindowsCommand(transport: CommandTransport, windowsCommand: string, options: { timeoutMs: number; signal?: AbortSignal }): Promise<RunResult> {
-  return transport.run(inBoxCommand("windows", WINDOWS_COMMAND_SCRIPT, { session: "desktop", timeoutMs: options.timeoutMs }), {
+  const stdinBytes = Buffer.byteLength(windowsCommand, "utf8");
+  return transport.run(inBoxCommand("windows", WINDOWS_COMMAND_SCRIPT, { session: "desktop", timeoutMs: options.timeoutMs, stdinBytes }), {
     stdin: windowsCommand,
+    stdinExact: stdinBytes > 0,
     timeoutMs: options.timeoutMs + 30_000,
     signal: options.signal,
   });

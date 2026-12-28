@@ -6824,12 +6824,14 @@ export class Boxes {
     try {
       result = await task(transport);
     } catch (error) {
+      if (signal?.aborted) throw signal.reason;
       if (!(error instanceof TransportError) || error.code !== "unreachable") throw error;
       const reconnecting = this.#deps.reconnecting?.(box) ?? null;
       if (reconnecting) throw new BoxError("reconnecting", `Box ${box.name} does not answer yet: ${reconnecting}`);
       const reach = this.#deps.reach;
       if (reach?.notAnswering(box.id)) throw new BoxError("unreachable", `Box ${box.name} does not answer. ${error.message}`);
       const current = await this.#observe(box, { signal }).catch(() => null);
+      if (signal?.aborted) throw signal.reason;
       if (current && current.state !== "ready") this.#require(current, "ready");
       reach?.failed(current ?? box, error.message, { agentError: describeErrorForAgent(error, "Reaching the box") });
       throw new BoxError("unreachable", `Box ${box.name} is running but does not answer. ${error.message}`);
@@ -6889,15 +6891,17 @@ export class Boxes {
     const jobs = options.job && !(capabilities.os === "windows" && session === "desktop") ? this.#jobsOf(box.id) : null;
     const maxOutputBytes = options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
     const job = jobs && options.job ? { id: options.job, forget: [...jobs.received], prune: !jobs.pruned, maxOutputBytes } : undefined;
-    const hasStdin = hasNonEmptyInput(options.stdin);
+    const stdinBytes = stdinByteLength(options.stdin);
+    const exactStdin = capabilities.os === "windows" && (Boolean(job) || session === "desktop");
     options.onSend?.();
     // Every box stops a command at its timeout itself; bb-box's own comes a moment later.
     const inBox = options.timeoutMs;
     const result = await this.#reach(
       box,
       (transport) =>
-        transport.run(command(capabilities.os, script, { cwd: options.cwd, session, env, timeoutMs: inBox, job, hasStdin }), {
+        transport.run(command(capabilities.os, script, { cwd: options.cwd, session, env, timeoutMs: inBox, job, stdinBytes }), {
           stdin: options.stdin,
+          ...(exactStdin && stdinBytes > 0 ? { stdinExact: true } : {}),
           timeoutMs: inBox === undefined ? options.timeoutMs : inBox + LOCAL_TIMEOUT_GRACE_MS,
           signal: options.signal,
           maxOutputBytes,
@@ -6926,15 +6930,21 @@ export class Boxes {
    * thread's environment first, so it takes one round trip. "desktop" runs
    * it in the box's logged-in desktop session.
    */
-  async runOwn(box: BoxRecord, script: string, options: { session?: Session; stdin?: string | Uint8Array; timeoutMs: number; maxOutputBytes?: number; signal?: AbortSignal }): Promise<RunResult> {
+  async runOwn(
+    box: BoxRecord,
+    script: string,
+    options: { session?: Session; stdin?: string | Uint8Array; stdinExact?: boolean; timeoutMs: number; maxOutputBytes?: number; signal?: AbortSignal },
+  ): Promise<RunResult> {
     const capabilities = box.capabilities;
     const session = options.session === "desktop" && !capabilities.command?.inDesktopSession ? "desktop" : "default";
-    const hasStdin = hasNonEmptyInput(options.stdin);
+    const stdinBytes = stdinByteLength(options.stdin);
+    const stdinExact = options.stdinExact === true || (capabilities.os === "windows" && session === "desktop" && stdinBytes > 0);
     return this.#reach(
       box,
       (transport) =>
-        transport.run(command(capabilities.os, script, { session, timeoutMs: options.timeoutMs, hasStdin }), {
+        transport.run(command(capabilities.os, script, { session, timeoutMs: options.timeoutMs, stdinBytes }), {
           stdin: options.stdin,
+          ...(stdinExact ? { stdinExact: true } : {}),
           timeoutMs: options.timeoutMs + LOCAL_TIMEOUT_GRACE_MS,
           signal: options.signal,
           maxOutputBytes: options.maxOutputBytes,
@@ -6962,12 +6972,13 @@ export class Boxes {
    * box's next command then removes; while it runs, the end of its output
    * so far; null when the box has no such job.
    */
-  async job(threadId: string, ref: string, id: string, options: { signal?: AbortSignal; maxOutputBytes?: number } = {}): Promise<{ box: BoxRecord; job: JobResult | null }> {
+  async job(threadId: string, ref: string, id: string, options: { signal?: AbortSignal; maxOutputBytes?: number; timeoutMs?: number } = {}): Promise<{ box: BoxRecord; job: JobResult | null }> {
     const box = await this.get(threadId, ref);
     const maxOutputBytes = options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
+    const timeoutMs = options.timeoutMs ?? 30_000;
     const result = await this.#reach(
       box,
-      (transport) => transport.run(jobScript(id, maxOutputBytes / 2, box.capabilities.os), { timeoutMs: 30_000, signal: options.signal, maxOutputBytes }),
+      (transport) => transport.run(jobScript(id, maxOutputBytes / 2, box.capabilities.os), { timeoutMs, signal: options.signal, maxOutputBytes }),
       options.signal,
     );
     if (result.exitCode === 3) return { box, job: null };
@@ -7743,7 +7754,7 @@ export class Boxes {
   }
 }
 
-function hasNonEmptyInput(stdin: string | Uint8Array | undefined): boolean {
-  if (stdin === undefined) return false;
-  return typeof stdin === "string" ? stdin.length > 0 : stdin.byteLength > 0;
+function stdinByteLength(stdin: string | Uint8Array | undefined): number {
+  if (stdin === undefined) return 0;
+  return typeof stdin === "string" ? Buffer.byteLength(stdin, "utf8") : stdin.byteLength;
 }

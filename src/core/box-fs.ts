@@ -79,7 +79,7 @@ export interface FsRunResult {
   readonly truncated: boolean;
 }
 
-export type FsRun = (script: string, options: { stdin?: Uint8Array; timeoutMs: number; maxOutputBytes: number }) => Promise<FsRunResult>;
+export type FsRun = (script: string, options: { stdin?: Uint8Array; stdinExact?: boolean; timeoutMs: number; maxOutputBytes: number }) => Promise<FsRunResult>;
 
 export interface FsEntry {
   readonly name: string;
@@ -659,7 +659,7 @@ export function searchUsesCorpus(corpus: SearchCorpus, root: string, flags: Sear
   return corpus.covers(root) && !flags.regex;
 }
 
-async function checked(run: FsRun, script: string, options: { stdin?: Uint8Array; timeoutMs: number; maxOutputBytes: number }): Promise<FsRunResult | { error: string }> {
+async function checked(run: FsRun, script: string, options: { stdin?: Uint8Array; stdinExact?: boolean; timeoutMs: number; maxOutputBytes: number }): Promise<FsRunResult | { error: string }> {
   const result = await run(script, options);
   if (result.timedOut) return { error: words("timeout") };
   if (result.truncated) return { error: words("truncated") };
@@ -719,7 +719,13 @@ export async function writeFileAt(box: FsBox, path: string, content: string, exp
   if (Buffer.byteLength(content) > 4 * 1024 * 1024) return { error: words("too-large") };
   const mode: WriteMode = expectedSha256 === null ? "overwrite" : "guard";
   if (mode === "guard" && !HASH.test(expectedSha256 ?? "")) return { error: words("bad-hash") };
-  const result = await checked(run, writeScript(box.os, abs, expectedSha256 ?? "", mode), { stdin: Buffer.from(content), timeoutMs: 20_000, maxOutputBytes: SMALL_OUT });
+  const data = Buffer.from(content);
+  const result = await checked(run, writeScript(box.os, abs, expectedSha256 ?? "", mode, data.byteLength), {
+    stdin: data,
+    ...(box.os === "windows" && data.byteLength > 0 ? { stdinExact: true } : {}),
+    timeoutMs: 20_000,
+    maxOutputBytes: SMALL_OUT,
+  });
   if (!isResult(result)) return result;
   if (result.exitCode !== 0) return { error: failureWords(result) };
   const parsed = parseWrite(result.stdout);

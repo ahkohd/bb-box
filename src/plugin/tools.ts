@@ -733,9 +733,12 @@ export function sceneWords(plan: ClipPlan): string[] {
   ];
 }
 
-export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: number; runWaitMs?: number } = {}): void {
+export const DETACHED_JOB_CHECK_MS = 10_000;
+
+export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: number; runWaitMs?: number; detachCheckMs?: number } = {}): void {
   const registerTool = toolsForPurposes(bb);
   const runWaitMs = options.runWaitMs ?? RUN_WAIT_MS;
+  const detachCheckMs = options.detachCheckMs ?? DETACHED_JOB_CHECK_MS;
   const { boxes } = app;
 
   /**
@@ -982,9 +985,28 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
   /** After box_run stops waiting (#486): checks the job, or errors when missing or silent. */
   const detached = async (owner: string, box: BoxRecord, job: string, signal: AbortSignal): Promise<PluginAgentToolResult> => {
     const waited = Math.round(runWaitMs / 1000);
+    const checkController = new AbortController();
+    const onAbort = () => checkController.abort(signal.reason);
+    if (signal.aborted) checkController.abort(signal.reason);
+    else signal.addEventListener("abort", onAbort, { once: true });
+    let checkTimer: ReturnType<typeof setTimeout> | undefined;
+    const checkTimedOut = new Promise<never>((_, reject) => {
+      checkTimer = setTimeout(() => {
+        const timeoutError = new Error("detached job check timed out");
+        checkController.abort(timeoutError);
+        reject(timeoutError);
+      }, detachCheckMs);
+    });
+    checkTimedOut.catch(() => undefined);
     let so: Awaited<ReturnType<typeof boxes.job>>;
     try {
-      so = await boxes.job(owner, box.id, job, { signal, maxOutputBytes: RUN_OUTPUT_BYTES });
+      const checking = boxes.job(owner, box.id, job, {
+        signal: checkController.signal,
+        maxOutputBytes: RUN_OUTPUT_BYTES,
+        timeoutMs: detachCheckMs,
+      });
+      checking.catch(() => undefined);
+      so = await Promise.race([checking, checkTimedOut]);
     } catch {
       const text = `Box ${box.name} did not answer after ${waited} s, so ${PRODUCT} does not know whether the command still runs there as job ${job}.`;
       return {
@@ -996,6 +1018,9 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
         ],
         isError: true,
       };
+    } finally {
+      clearTimeout(checkTimer);
+      signal.removeEventListener("abort", onAbort);
     }
     if (so.job === null) {
       const text = `The command did not finish within ${waited} s, and box ${box.name} has no job ${job}.`;

@@ -1313,20 +1313,72 @@ test("a Windows job stays under the command limit with 20 variable names, 50 fin
     env,
     timeoutMs: 600_000,
     job: { id: "0123456789ab", forget, prune: false },
-    hasStdin: false,
+    stdinBytes: 0,
   });
   const encoded = powershellCommand(jobNoStdin);
   assert.ok(encoded.length <= COMMAND_LIMIT, `length ${encoded.length} exceeded ${COMMAND_LIMIT}`);
   assert.ok(!jobNoStdin.includes("OpenStandardInput"), "empty input file avoids reading stdin");
   assert.match(jobNoStdin, /\[IO\.File\]::WriteAllBytes\(\(Join-Path \$bbJob 'in'\),\[byte\[\]\]@\(\)\)/);
   const jobWithStdin = command("windows", "Write-Output ok", {
-    job: { id: "0123456789ab", forget: [], prune: false },
-    hasStdin: true,
+    job: { id: "0123456789ab", forget: [], prune: true },
+    stdinBytes: 1234,
   });
-  assert.match(jobWithStdin, /\[Console\]::OpenStandardInput\(\)\.CopyTo\(\$f\)/);
-  assert.ok(!desktopScript("Write-Output ok", 5_000, undefined, false).includes("OpenStandardInput"));
-  assert.match(desktopScript("Write-Output ok", 5_000, undefined, false), /\[IO\.File\]::WriteAllBytes\("\$bbDir\\in", \[byte\[\]\]@\(\)\)/);
+  assert.match(jobWithStdin, /\$bbIn=Join-Path \$bbJobs '0123456789ab\.in';\$f=\[IO\.File\]::Create\(\$bbIn\);/);
+  assert.match(jobWithStdin, /\$rem=1234;/);
+  assert.match(jobWithStdin, /\$in\.ReadAsync\(\$buf,0,\[Math\]::Min\(\$buf\.Length,\$rem\)\)/);
+  assert.match(jobWithStdin, /bb-box: the command did not run: /);
+  assert.match(jobWithStdin, /Move-Item -Force -LiteralPath \$bbIn -Destination \(Join-Path \$bbJob 'in'\);/);
+  assert.ok(jobWithStdin.indexOf("$bbIn=Join-Path") < jobWithStdin.indexOf("New-Item -ItemType Directory -Force -Path $bbJob|"));
+  assert.match(jobWithStdin, /\^bb-box-\[0-9a-f\]\{16\}\\\.ps1\$/);
+  assert.match(jobWithStdin, /AddMinutes\(-10\)/);
+  assert.ok(!desktopScript("Write-Output ok", 5_000, undefined, 0).includes("OpenStandardInput"));
+  assert.match(desktopScript("Write-Output ok", 5_000, undefined, 0), /\[IO\.File\]::WriteAllBytes\("\$bbDir\\in", \[byte\[\]\]@\(\)\)/);
+  const desktopWithStdin = desktopScript("Write-Output ok", 5_000, undefined, 1234);
+  assert.match(desktopWithStdin, /\$rem=1234;/);
+  assert.match(desktopWithStdin, /Remove-Item -Recurse -Force -LiteralPath \$bbDir -ErrorAction Ignore/);
   assert.throws(() => command("windows", "ok", { job: { id: "0123456789ab", forget: ["../bad"], prune: false } }), /is not a job ID/);
+});
+
+test("Windows jobs, desktop commands and runOwn mark non-empty stdin as exact while plain Windows commands do not", async () => {
+  const desktop: BoxKind = {
+    ...FAKE_KINDS[1]!,
+    id: "windows-desktop",
+    capabilities: { ...FAKE_KINDS[1]!.capabilities, os: "windows", computerUse: null, enrol: false },
+  };
+  const world = setup({ kinds: [desktop], shell: FAKE_PWSH });
+  const box = await ready(world.boxes, await world.boxes.acquire({ threadId: THREAD, projectId: null, kind: "windows-desktop" }));
+  const seen: Array<{ script: string; stdinExact: boolean | undefined; stdin: string | Uint8Array | undefined }> = [];
+  const origTransports = world.backend.transports.bind(world.backend);
+  world.backend.transports = async (guest, kind) => {
+    const base = await origTransports(guest, kind);
+    return {
+      ...base,
+      command: {
+        ...base.command!,
+        run: async (script, options = {}) => {
+          seen.push({ script, stdinExact: options.stdinExact, stdin: options.stdin });
+          return { exitCode: 0, stdout: "ok\n", stderr: "", timedOut: false, durationMs: 1, truncated: false };
+        },
+      },
+    };
+  };
+  await world.boxes.run(THREAD, box.name, "Write-Output hi", { stdin: "job-bytes", job: "0123456789ab" });
+  await world.boxes.run(THREAD, box.name, "Write-Output hi", { stdin: "desk-bytes", session: "desktop" });
+  await world.boxes.run(THREAD, box.name, "Write-Output hi", { stdin: "plain-bytes" });
+  await world.boxes.run(THREAD, box.name, "Write-Output hi", { stdin: "", job: "0123456789ac" });
+  await world.boxes.runOwn(box, "Set-Clipboard", { session: "desktop", stdin: "clip-bytes", timeoutMs: 5_000 });
+  await world.boxes.runOwn(box, "Write-Output own", { stdin: Buffer.from("own-bytes"), stdinExact: true, timeoutMs: 5_000 });
+  const calls = seen.filter((entry) => entry.stdin !== undefined);
+  assert.equal(calls.length, 6);
+  assert.equal(calls[0]!.stdinExact, true);
+  assert.match(calls[0]!.script, /\$rem=9;/);
+  assert.equal(calls[1]!.stdinExact, true);
+  assert.match(calls[1]!.script, /\$rem=10;/);
+  assert.equal(calls[2]!.stdinExact, undefined);
+  assert.equal(calls[3]!.stdinExact, undefined);
+  assert.equal(calls[4]!.stdinExact, true);
+  assert.match(calls[4]!.script, /\$rem=10;/);
+  assert.equal(calls[5]!.stdinExact, true);
 });
 
 test("a Windows command starts a watchdog that stops it in the box at its timeout", async () => {

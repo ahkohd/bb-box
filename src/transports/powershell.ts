@@ -22,12 +22,18 @@
 // the next command reads, deletes and runs.
 
 import { randomBytes } from "node:crypto";
+import { STAGE_STALL_MS, WRITE_STALL_MS, copyStdinToFile } from "./powershell-stdin.ts";
+
+export { STAGE_STALL_MS, WRITE_STALL_MS, copyStdinToFile };
 
 /** The longest command sent on the command line, leaving room for sshd's shell and its arguments. */
 export const COMMAND_LIMIT = 32_000;
-export const STAGE_STALL_MS = 30_000;
-export const WRITE_STALL_MS = 45_000;
+export const STAGED_PRUNE_MINUTES = 10;
 export const NO_DETACH = "# bb-box-no-detach\n";
+export const PRUNE_STAGED =
+  `Get-ChildItem -File -LiteralPath ([IO.Path]::GetTempPath()) -Filter 'bb-box-*.ps1' -ErrorAction Ignore|` +
+  `Where-Object{$_.Name -cmatch '^bb-box-[0-9a-f]{16}\\.ps1$' -and $_.LastWriteTimeUtc -lt [DateTime]::UtcNow.AddMinutes(-${STAGED_PRUNE_MINUTES})}|` +
+  `ForEach-Object{Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Ignore};`;
 const DETACHED_CONNECT_MS = 60_000;
 
 /** $PSStyle is PowerShell 7's; Windows PowerShell has none and no colours. */
@@ -123,24 +129,13 @@ function stagedPath(name: string): string {
   return `$p=Join-Path ([IO.Path]::GetTempPath()) '${name}';`;
 }
 
-function copyStdinToFile(targetVar: string, bytes: number, stallMs: number, errorPrefix: string): string {
-  if (bytes === 0) return `[IO.File]::WriteAllBytes(${targetVar},[byte[]]@())`;
-  const stallSec = Math.max(1, Math.round(stallMs / 1000));
-  const loop =
-    `$rem=${bytes};while($rem -gt 0){$rt=$in.ReadAsync($buf,0,[Math]::Min($buf.Length,$rem));` +
-    `if(-not $rt.Wait(${stallMs})){$why='no input arrived within ${stallSec} s';break};` +
-    `$n=$rt.GetAwaiter().GetResult();if($n -le 0){$why='input ended after '+((${bytes})-$rem)+' of ${bytes} bytes';break};` +
-    `$f.Write($buf,0,$n);$rem-=$n}`;
-  return (
-    `$f=[IO.File]::Create(${targetVar});$in=[Console]::OpenStandardInput();$buf=New-Object byte[] 65536;$why=$null;` +
-    `try{${loop}}catch{$why=$_.Exception.Message.TrimEnd('.')}finally{$f.Close()};` +
-    `if($why){Remove-Item -LiteralPath ${targetVar} -Force -ErrorAction Ignore;[Console]::Error.WriteLine('${errorPrefix}'+$why+'.');[Console]::Error.Flush();[Environment]::Exit(1)}`
-  );
-}
-
 /** Writes stdin, the bytes of scriptText, to the staged script `name`. */
 export function stageCommand(name: string, bytes: number, stallMs: number = STAGE_STALL_MS): string {
-  return `${stagedPath(name)}${copyStdinToFile("$p", bytes, stallMs, "bb-box: the command did not run: ")}`;
+  return `${stagedPath(name)}${copyStdinToFile("$p", bytes, stallMs, "bb-box: the command did not run: ")};${PRUNE_STAGED}`;
+}
+
+export function removeStagedCommand(name: string): string {
+  return `${stagedPath(name)}Remove-Item -LiteralPath $p -Force -ErrorAction Ignore`;
 }
 
 /** Reads the staged script `name`, deletes it and runs it. */
@@ -274,7 +269,7 @@ export function carryingScript(variable: string, scriptFile: string): string {
   return `('${variable}=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('''+[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(${variable}))+'''));'+${scriptFile})`;
 }
 
-export function desktopScript(script: string, timeoutMs: number | undefined, carried?: string, hasStdin = true): string {
+export function desktopScript(script: string, timeoutMs: number | undefined, carried?: string, stdinBytes?: number): string {
   const timeout =
     timeoutMs === undefined
       ? ""
@@ -284,11 +279,14 @@ export function desktopScript(script: string, timeoutMs: number | undefined, car
     $bbExit = 1
   }
 `;
-  const writeStdin = hasStdin
-    ? String.raw`$bbFile = [IO.File]::Create("$bbDir\in")
+  const writeStdin =
+    stdinBytes === 0
+      ? String.raw`[IO.File]::WriteAllBytes("$bbDir\in", [byte[]]@())`
+      : stdinBytes !== undefined && stdinBytes > 0
+        ? copyStdinToFile('"$bbDir\\in"', stdinBytes, STAGE_STALL_MS, "bb-box: the command did not run: ", "Remove-Item -Recurse -Force -LiteralPath $bbDir -ErrorAction Ignore")
+        : String.raw`$bbFile = [IO.File]::Create("$bbDir\in")
 [Console]::OpenStandardInput().CopyTo($bbFile)
-$bbFile.Close()`
-    : String.raw`[IO.File]::WriteAllBytes("$bbDir\in", [byte[]]@())`;
+$bbFile.Close()`;
   return String.raw`$ErrorActionPreference = 'Stop'
 $bbId = 'bb-box-' + [guid]::NewGuid().ToString('n')
 $bbDir = Join-Path ([IO.Path]::GetTempPath()) $bbId

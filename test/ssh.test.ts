@@ -1608,6 +1608,10 @@ test("Windows staging and file-write scripts read an exact byte count with a per
     assert.ok(!emptyScript.includes("OpenStandardInput"));
     assert.match(emptyScript, /\[IO\.File\]::WriteAllBytes/);
   }
+  const stagedWithPrune = stageCommand("bb-box-0123456789abcdef.ps1", 1234, 30_000);
+  assert.match(stagedWithPrune, /\^bb-box-\[0-9a-f\]\{16\}\\\.ps1\$/);
+  assert.match(stagedWithPrune, /-cmatch/);
+  assert.match(stagedWithPrune, /AddMinutes\(-10\)/);
   const partScript = writePartScript("stream.bin");
   assert.match(partScript, /\[Console\]::OpenStandardInput\(\)\.CopyTo\(\$f\)/);
   assert.doesNotMatch(partScript, /ReadAsync/);
@@ -1783,7 +1787,8 @@ test("a failed or timed-out Windows staging reports that the command did not run
     (error: unknown) => error instanceof SshError && /The command did not run: sending its text to the box timed out after 1 s\./.test(error.message),
   );
   const timedZeroEntries = log().filter((entry) => !entry.control).slice(beforeTimedZero);
-  assert.equal(timedZeroEntries.length, 1, "a staging that timed out after exit 0 must not run the staged script");
+  assert.ok(timedZeroEntries.every((entry) => !entry.command.includes("ReadAllText")), "a staging that timed out after exit 0 must not run the staged script");
+  assert.ok(timedZeroEntries.some((entry) => entry.command.includes("Remove-Item -LiteralPath $p")));
 
   const afterTimedZero = await ssh.run(target, "echo fresh-3", { timeoutMs: 5_000 }, "windows");
   assert.equal(afterTimedZero.exitCode, 0);
@@ -1809,5 +1814,128 @@ test("a failed or timed-out Windows staging reports that the command did not run
   assert.equal(afterShortRead.exitCode, 0);
   const fifthControl = log().filter((entry) => !entry.control).at(-1)!.args.find((arg) => arg.startsWith("ControlPath="));
   assert.ok(fifthControl && fifthControl !== fourthControl, "a short read retires the shared connection");
+
+  writeFileSync(overridePath, "#!/bin/sh\nkill -9 $$\n", { mode: 0o755 });
+  await assert.rejects(
+    ssh.run(target, `: ${"x".repeat(40_000)}`, { timeoutMs: 5_000 }, "windows"),
+    (error: unknown) =>
+      error instanceof SshError &&
+      error.message === "The command did not run: the connection that sent it ended." &&
+      !/staging exited with null/.test(error.message),
+  );
+  await ssh.dispose();
+});
+
+test("Windows commands with stdinExact stay on the shared connection with stdin held open and report a missing-stdin error cleanly", async () => {
+  const { ssh, log, dir, windows } = fakeSsh({ share: true });
+  const host = "192.0.2.82";
+  windows(host);
+  const target = at(host);
+  await ssh.answers(target, undefined, "windows");
+  const initialControl = log().filter((entry) => !entry.control).at(-1)!.args.find((arg) => arg.startsWith("ControlPath="));
+  assert.ok(initialControl);
+
+  const stateFile = join(dir, "exact-stdin-open");
+  const exactReader = `node -e '
+const fs = require("node:fs");
+let got = 0;
+let done = false;
+process.stdin.on("data", (chunk) => {
+  got += chunk.length;
+  if (got >= 11 && !done) {
+    done = true;
+    setTimeout(() => {
+      fs.writeFileSync(${JSON.stringify(stateFile)}, "open:" + got);
+      process.stdout.write("exact-ok\\n");
+      process.exit(0);
+    }, 150);
+  }
+});
+process.stdin.on("end", () => {
+  fs.writeFileSync(${JSON.stringify(stateFile)}, "eof:" + got);
+  process.exit(0);
+});
+'`;
+  const beforeExact = log().filter((entry) => !entry.control).length;
+  const ranExact = await ssh.run(target, exactReader, { stdin: Buffer.from("exact-bytes"), stdinExact: true, timeoutMs: 5_000 }, "windows");
+  assert.equal(ranExact.exitCode, 0);
+  assert.equal(ranExact.stdout, "exact-ok\n");
+  assert.equal(readFileSync(stateFile, "utf8"), "open:11");
+  const exactEntry = log().filter((entry) => !entry.control)[beforeExact]!;
+  assert.ok(exactEntry.args.includes(initialControl));
+  assert.ok(!exactEntry.args.includes("ControlPath=none"));
+
+  const beforeStreamExact = log().filter((entry) => !entry.control).length;
+  const streamedChunks: string[] = [];
+  const streamedExact = await ssh.stream(
+    target,
+    exactReader,
+    { stdin: Buffer.from("exact-bytes"), stdinExact: true, timeoutMs: 5_000, onOutput: (chunk) => streamedChunks.push(Buffer.from(chunk).toString()) },
+    "windows",
+  );
+  assert.equal(streamedExact.exitCode, 0);
+  assert.equal(streamedChunks.join(""), "exact-ok\n");
+  const streamExactEntry = log().filter((entry) => !entry.control)[beforeStreamExact]!;
+  assert.ok(streamExactEntry.args.includes(initialControl));
+
+  await assert.rejects(
+    ssh.run(
+      target,
+      "echo 'bb-box: the command did not run: no input arrived within 30 s.' >&2; exit 1",
+      { stdin: Buffer.from("exact-bytes"), stdinExact: true, timeoutMs: 5_000 },
+      "windows",
+    ),
+    (error: unknown) => error instanceof SshError && error.message === "The command did not run: no input arrived within 30 s.",
+  );
+  const afterStall = await ssh.run(target, "echo recovered", { timeoutMs: 5_000 }, "windows");
+  assert.equal(afterStall.exitCode, 0);
+  const nextControl = log().filter((entry) => !entry.control).at(-1)!.args.find((arg) => arg.startsWith("ControlPath="));
+  assert.ok(nextControl && nextControl !== initialControl);
+  await ssh.dispose();
+});
+
+test("failed, refused, timed-out, killed or cancelled staged commands remove their staged script file", async () => {
+  const { ssh, dir, windows } = fakeSsh({ share: true });
+  const host = "192.0.2.83";
+  windows(host);
+  const target = at(host);
+  await ssh.answers(target, undefined, "windows");
+  const tmpDir = join(dir, "home", host, "tmp");
+  const stagedFiles = () => (existsSync(tmpDir) ? readdirSync(tmpDir).filter((name) => /^bb-box-[0-9a-f]{16}\.ps1$/.test(name)) : []);
+  const longScript = `: ${"x".repeat(40_000)}\necho ran`;
+
+  mkdirSync(join(dir, "staged-refuse"), { recursive: true });
+  writeFileSync(join(dir, "staged-refuse", host), "");
+  const refused = await ssh.run(target, longScript, { timeoutMs: 5_000 }, "windows");
+  assert.equal(refused.exitCode, 255);
+  assert.deepEqual(stagedFiles(), []);
+
+  mkdirSync(join(dir, "stage-override"), { recursive: true });
+  const overridePath = join(dir, "stage-override", host);
+  writeFileSync(overridePath, "#!/bin/sh\nprintf 'secret-value' > \"tmp/$1\"\nsleep 10\n", { mode: 0o755 });
+  await assert.rejects(
+    ssh.run(target, longScript, { timeoutMs: 300 }, "windows"),
+    (error: unknown) => error instanceof SshError && /timed out/.test(error.message),
+  );
+  assert.deepEqual(stagedFiles(), []);
+
+  writeFileSync(overridePath, "#!/bin/sh\nprintf 'secret-value' > \"tmp/$1\"\nkill -9 $$\n", { mode: 0o755 });
+  await assert.rejects(
+    ssh.run(target, longScript, { timeoutMs: 5_000 }, "windows"),
+    (error: unknown) => error instanceof SshError && error.message === "The command did not run: the connection that sent it ended.",
+  );
+  assert.deepEqual(stagedFiles(), []);
+
+  const flagPath = join(dir, "stage-written");
+  writeFileSync(overridePath, `#!/bin/sh\nprintf 'secret-value' > "tmp/$1"\n: > '${flagPath}'\nsleep 10\n`, { mode: 0o755 });
+  const controller = new AbortController();
+  const cancelled = ssh.run(target, longScript, { timeoutMs: 5_000, signal: controller.signal }, "windows");
+  const deadline = Date.now() + 3_000;
+  while (!existsSync(flagPath) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.ok(existsSync(flagPath));
+  controller.abort(new Error("cancelled"));
+  await assert.rejects(cancelled, /cancelled/);
+  assert.deepEqual(stagedFiles(), []);
+
   await ssh.dispose();
 });

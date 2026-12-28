@@ -4,7 +4,7 @@
 
 import { createHash, randomBytes } from "node:crypto";
 import { posix } from "node:path";
-import { DESKTOP_EXITS, NO_DETACH, PRELUDE, desktopScript, scriptText } from "../transports/powershell.ts";
+import { DESKTOP_EXITS, NO_DETACH, PRELUDE, PRUNE_STAGED, STAGE_STALL_MS, copyStdinToFile, desktopScript, scriptText } from "../transports/powershell.ts";
 import { LOADS_ENV } from "../transports/process.ts";
 import { DEFAULT_MAX_OUTPUT_BYTES, type GuestOs } from "../transports/types.ts";
 import { AWK_DAEMON_MATCHER } from "./daemon-match.ts";
@@ -154,7 +154,7 @@ export interface CommandOptions {
   readonly timeoutMs?: number;
   /** On Linux and macOS, runs the command as a job, whose result outlives bb-box (#405). */
   readonly job?: JobOptions;
-  readonly hasStdin?: boolean;
+  readonly stdinBytes?: number;
 }
 
 export interface JobOptions {
@@ -289,7 +289,7 @@ const POWERSHELL_ESCAPE_QUOTES = "'[''\\u2018-\\u201b]','$&$&'";
  * itself. One PowerShell start, about 155 ms, is the job's cost over a
  * command in the session (measured on 7 October 2026).
  */
-function windowsJob(job: JobOptions, script: string, timeoutMs: number | undefined, envText: string | undefined, hasStdin: boolean): string {
+function windowsJob(job: JobOptions, script: string, timeoutMs: number | undefined, envText: string | undefined, stdinBytes?: number): string {
   assertJobId(job.id);
   for (const id of job.forget) assertJobId(id);
   const scriptPath = "(Join-Path $bbJob 'script.ps1')";
@@ -297,9 +297,16 @@ function windowsJob(job: JobOptions, script: string, timeoutMs: number | undefin
   const writeScript =
     `$bbBody=${ps(scriptText(script))};` +
     `[IO.File]::WriteAllText(${scriptPath},${carryPrefix}${ps(PRELUDE)}+'& ([scriptblock]::Create('''+[regex]::Replace($bbBody,${POWERSHELL_ESCAPE_QUOTES})+'''));exit 0',[Text.UTF8Encoding]::new($true));`;
-  const writeStdin = hasStdin
-    ? "$f=[IO.File]::Create((Join-Path $bbJob 'in'));try{[Console]::OpenStandardInput().CopyTo($f)}finally{$f.Close()};"
-    : "[IO.File]::WriteAllBytes((Join-Path $bbJob 'in'),[byte[]]@());";
+  const readStdinFirst =
+    stdinBytes !== undefined && stdinBytes > 0
+      ? `New-Item -ItemType Directory -Force -Path $bbJobs|Out-Null;$bbIn=Join-Path $bbJobs '${job.id}.in';${copyStdinToFile("$bbIn", stdinBytes, STAGE_STALL_MS, "bb-box: the command did not run: ")};`
+      : "";
+  const writeStdin =
+    stdinBytes === 0
+      ? "[IO.File]::WriteAllBytes((Join-Path $bbJob 'in'),[byte[]]@());"
+      : stdinBytes !== undefined && stdinBytes > 0
+        ? "Move-Item -Force -LiteralPath $bbIn -Destination (Join-Path $bbJob 'in');"
+        : "$f=[IO.File]::Create((Join-Path $bbJob 'in'));try{[Console]::OpenStandardInput().CopyTo($f)}finally{$f.Close()};";
   const forget = job.forget.length
     ? `foreach($j in ${ps(job.forget.join(" "))} -split ' '){Remove-Item -Recurse -Force -LiteralPath (Join-Path $bbJobs $j) -ErrorAction Ignore};`
     : "";
@@ -330,7 +337,8 @@ function windowsJob(job: JobOptions, script: string, timeoutMs: number | undefin
   return (
     `$bbJobs=Join-Path $HOME '.local\\state\\bb-box\\jobs';$bbJob=Join-Path $bbJobs '${job.id}';$q=[char]34;` +
     forget +
-    (job.prune ? `Get-ChildItem -Directory -LiteralPath $bbJobs -ErrorAction Ignore|Where-Object LastWriteTime -lt (Get-Date).AddDays(-${JOB_DAYS})|Remove-Item -Recurse -Force -ErrorAction Ignore;` : "") +
+    (job.prune ? `Get-ChildItem -Directory -LiteralPath $bbJobs -ErrorAction Ignore|Where-Object LastWriteTime -lt (Get-Date).AddDays(-${JOB_DAYS})|Remove-Item -Recurse -Force -ErrorAction Ignore;${PRUNE_STAGED}` : "") +
+    readStdinFirst +
     "New-Item -ItemType Directory -Force -Path $bbJob|Out-Null;" +
     writeScript +
     writeStdin +
@@ -472,10 +480,9 @@ function windowsCommand(script: string, options: CommandOptions): string {
   const carried = options.env === undefined ? undefined : WINDOWS_TEXT;
   const load = carried ? windowsLoads(windowsLoad(carried)) : fromFile;
   const elsewhere = `${carried ? "" : file}${load}${cd}${script}`;
-  const hasStdin = options.hasStdin ?? true;
-  if (options.session === "desktop") return `${write}${desktopScript(elsewhere, options.timeoutMs, carried, hasStdin)}`;
+  if (options.session === "desktop") return `${write}${desktopScript(elsewhere, options.timeoutMs, carried, options.stdinBytes)}`;
   // A job's runner keeps the timeout itself, as it outlives this command (#414).
-  if (options.job) return `${NO_DETACH}${write || file}${windowsJob(options.job, elsewhere, options.timeoutMs, carried, hasStdin)}`;
+  if (options.job) return `${NO_DETACH}${write || file}${windowsJob(options.job, elsewhere, options.timeoutMs, carried, options.stdinBytes)}`;
   return `${windowsTimeout(options.timeoutMs)}${write || file}${load}${cd}${script}`;
 }
 
