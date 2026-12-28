@@ -527,6 +527,13 @@ A box is a resource of its thread and gets what the thread's machine has.
   machine-wide variables. A variable set in BB for one project reaches a
   box only while a thread of that project runs there
   ([BB request 11](bb-requests.md#11-give-a-machine-a-projects-variables-without-a-thread-there)).
+  A command loads its variables from the env file's text, which it carries,
+  and writes the file for shells: on Linux and macOS with `mv`, on Windows
+  with one move over the old file, so no shell reads half a file. A command
+  that cannot write it removes a file that does not hold that text, and says
+  so on stderr, on which BB Box forgets that the box has the file, so a
+  sweep writes it
+  ([159](decisions/159-a-command-loads-its-variables-from-the-text-it-carries.md)).
   A shell already open keeps its values until it reads the env file again.
   `git` takes GitHub credentials from `gh`, and fetches GitHub's SSH URLs
   over HTTPS.

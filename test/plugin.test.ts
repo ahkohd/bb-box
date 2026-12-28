@@ -3227,7 +3227,7 @@ test("where a stop keeps a box's session, a spare waits stopped as a BB machine,
 test("a Windows kind keeps its spare as a manual machine enrolled ahead, which a claim renames and a release removes, and New box refuses Windows by name (#539)", async (t) => {
   const kind: BoxKind = { ...FAKE_WINDOWS_KIND, capabilities: { ...FAKE_WINDOWS_KIND.capabilities, enrol: true } };
   const shell = join(tempDir("windows-shell"), "pwsh");
-  writeFileSync(shell, `#!/bin/sh\ncase "$2" in *Schedule.Service*|*Set-Content*) exit 0 ;; *"]::Daemon("*) exit ${ACCESS_CHECK_EXITS.noDaemon} ;; esac\nexit 1\n`);
+  writeFileSync(shell, `#!/bin/sh\ncase "$2" in *Schedule.Service*|*bbBoxHolds*) exit 0 ;; *"]::Daemon("*) exit ${ACCESS_CHECK_EXITS.noDaemon} ;; esac\nexit 1\n`);
   chmodSync(shell, 0o755);
   const { bb, harness, app, world, tool } = await start({ "fake-enabled": true }, { kinds: [kind], shell });
   t.after(() => harness.lifecycle.dispose());

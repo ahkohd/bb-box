@@ -245,7 +245,11 @@ const UNSTARTED_GRACE_MS = 5_000;
 /** How long a desktop command's task may take to start at all. */
 const UNSTARTED_LIMIT_MS = 60_000;
 
-export function desktopScript(script: string, timeoutMs: number | undefined): string {
+export function carryingScript(variable: string, scriptFile: string): string {
+  return `('${variable}=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('''+[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(${variable}))+'''));'+${scriptFile})`;
+}
+
+export function desktopScript(script: string, timeoutMs: number | undefined, carried?: string): string {
   const timeout =
     timeoutMs === undefined
       ? ""
@@ -262,7 +266,7 @@ New-Item -ItemType Directory -Path $bbDir | Out-Null
 $bbFile = [IO.File]::Create("$bbDir\in")
 [Console]::OpenStandardInput().CopyTo($bbFile)
 $bbFile.Close()
-Set-Content -LiteralPath "$bbDir\run.ps1" -Value ${literal(powershellCommand(script))}
+Set-Content -LiteralPath "$bbDir\run.ps1" -Value ${carried === undefined ? literal(powershellCommand(script)) : carryingScript(carried, literal(powershellCommand(script)))}
 Set-Content -LiteralPath "$bbDir\run.cmd" -Value @(
   ('@type nul >"' + $bbDir + '\started"'),
   ('@"' + [Environment]::ProcessPath + '" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $bbDir + '\run.ps1" <"' + $bbDir + '\in" >"' + $bbDir + '\out" 2>"' + $bbDir + '\err"'),
