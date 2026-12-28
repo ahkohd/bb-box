@@ -93,7 +93,11 @@ type Spawned = Omit<RunResult, "stdout" | "stderr" | "truncated"> & {
   readonly marked: boolean;
 };
 
-interface SpawnOptions extends RunOptions {
+export interface CommandRunOptions extends RunOptions {
+  readonly keepStdinOpen?: boolean;
+}
+
+interface SpawnOptions extends CommandRunOptions {
   readonly endOnStdoutMark?: boolean;
   readonly omitStderrMarkOnSuccess?: boolean;
   readonly stallMs?: number;
@@ -227,7 +231,7 @@ export class CommandLine {
     return this.#options.error?.(message, failure) ?? new CommandError(message, failure);
   }
 
-  run(script: string, options: RunOptions = {}): Promise<RunResult> {
+  run(script: string, options: CommandRunOptions = {}): Promise<RunResult> {
     const stdout = new Capture(options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES);
     const stderr = new Capture(options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES);
     return this.#spawn(script, options, (chunk) => stdout.push(chunk), (chunk) => stderr.push(chunk)).then(({ exitCode, timedOut, durationMs }) => ({
@@ -255,11 +259,11 @@ export class CommandLine {
    * Writes `data` to `path`, creating parent directories. In a shell that is
    * not POSIX, `script` writes stdin to the file, and `mode` is its concern.
    */
-  async writeFile(path: string, data: Uint8Array, options: { mode?: string; script?: string; timeoutMs?: number; signal?: AbortSignal } = {}): Promise<void> {
+  async writeFile(path: string, data: Uint8Array, options: { mode?: string; script?: string; timeoutMs?: number; signal?: AbortSignal; keepStdinOpen?: boolean } = {}): Promise<void> {
     const target = quote(path);
     const chmod = options.mode ? ` && chmod ${quote(options.mode)} ${target}` : "";
     const script = options.script ?? `mkdir -p -- "$(dirname -- ${target})" && cat > ${target}${chmod}`;
-    const result = await this.run(script, { stdin: data, timeoutMs: options.timeoutMs ?? 120_000, signal: options.signal });
+    const result = await this.run(script, { stdin: data, keepStdinOpen: options.keepStdinOpen, timeoutMs: options.timeoutMs ?? 120_000, signal: options.signal });
     if (result.exitCode !== 0) {
       throw this.#error(failure(`write ${path}`, result), {
         kind: result.timedOut ? "timed_out" : "exit",
@@ -374,9 +378,13 @@ export class CommandLine {
       // After a kill, anything that inherited the pipes could hold them open,
       // so the result is settled on exit rather than on close. A command line
       // that has exited already is settled at once.
+      const closeStdin = () => {
+        if (!child.stdin.destroyed) child.stdin.destroy();
+      };
       const kill = () => {
         killed = true;
         clearTimers();
+        closeStdin();
         if (child.exitCode === null && child.signalCode === null) {
           child.kill("SIGKILL");
           return;
@@ -413,6 +421,7 @@ export class CommandLine {
         if (settled) return;
         settled = true;
         clearTimers();
+        if (options.keepStdinOpen || killed) closeStdin();
         options.signal?.removeEventListener("abort", abort);
         if (error) return reject(error);
         if (options.signal?.aborted && !timedOut) return reject(options.signal.reason);
@@ -479,6 +488,7 @@ export class CommandLine {
       );
       child.on("close", (code) => ended(code));
       child.on("exit", (code) => {
+        if (options.keepStdinOpen) closeStdin();
         if (!killed) return;
         child.stdout.destroy();
         child.stderr.destroy();
@@ -487,8 +497,12 @@ export class CommandLine {
       child.stdin.on("error", () => {
         // The other side may exit before reading all of stdin.
       });
-      if (options.stdin !== undefined) child.stdin.end(options.stdin);
-      else child.stdin.end();
+      if (options.stdin !== undefined) {
+        if (options.keepStdinOpen) child.stdin.write(options.stdin);
+        else child.stdin.end(options.stdin);
+      } else {
+        child.stdin.end();
+      }
     });
   }
 }

@@ -249,8 +249,7 @@ test("a Windows rewrite or removal that cannot read the file takes it as not rig
 });
 
 const decoded = (text: string, pattern: RegExp) => Buffer.from(pattern.exec(text)![1]!, "base64").toString("utf8");
-const JOB_FILE = /FromBase64String\('([A-Za-z0-9+/=]+)'\)\)\)\);/;
-const ENCODED_SCRIPT = /FromBase64String\('([A-Za-z0-9+/=]+)'\)/;
+const JOB_BODY = /\$bbBody='((?:[^']|'')*)';\[IO\.File\]::WriteAllText/;
 const DESKTOP_SCRIPT = /FromBase64String\(''([A-Za-z0-9+/=]+)''\)/;
 const CARRIED = "BBX_CARRIED_ONCE";
 
@@ -258,10 +257,11 @@ test("a Windows job and desktop command carry the text into their script file, o
   const env = windowsEnv(CARRIED);
   const job = command("windows", "x", { env, job: JOB });
   const desktop = command("windows", "x", { env, session: "desktop" });
-  assert.match(job, /\[IO\.File\]::WriteAllText\(\(Join-Path \$bbJob 'script\.ps1'\),\('\$bbBoxText=/);
+  assert.match(job, /\[IO\.File\]::WriteAllText\(\(Join-Path \$bbJob 'script\.ps1'\),'\$bbBoxText=/);
   assert.match(desktop, /Set-Content -LiteralPath "\$bbDir\\run\.ps1" -Value \('\$bbBoxText=/);
+  const jobInner = JOB_BODY.exec(job)![1]!.replaceAll("''", "'");
   for (const [outer, inner] of [
-    [job, decoded(decoded(job, JOB_FILE), ENCODED_SCRIPT)],
+    [job, jobInner],
     [desktop, decoded(desktop, DESKTOP_SCRIPT)],
   ] as const) {
     assert.match(inner, /\. \(\[scriptblock\]::Create\(\$bbBoxText\)\)/);

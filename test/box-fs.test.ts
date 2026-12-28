@@ -931,3 +931,34 @@ test("Windows scripts quote a tab, and a search without ripgrep can match a word
   assert.match(search, /\[regex\]::Escape/);
   assert.doesNotMatch(search, /\.Contains\(/);
 });
+
+test("Windows panel file save reads an exact byte count and requests stdinExact for non-empty content", async () => {
+  const withBytes = writeScript("windows", "C:\\Users\\box\\note.txt", "", "overwrite", 1234);
+  assert.match(withBytes, /\$rem=1234;/);
+  assert.match(withBytes, /\$in\.ReadAsync\(\$buf,0,\[Math\]::Min\(\$buf\.Length,\$rem\)\)/);
+  assert.match(withBytes, /\$rt\.Wait\(45000\)/);
+  const empty = writeScript("windows", "C:\\Users\\box\\note.txt", "", "overwrite", 0);
+  assert.ok(!empty.includes("OpenStandardInput"));
+  assert.match(empty, /\[IO\.File\]::WriteAllBytes\(\$bbFilesTmp,\[byte\[\]\]@\(\)\)/);
+
+  const windowsBox: FsBox = { id: "bx_win", os: "windows", state: "ready", command: true, device: false };
+  const calls: Array<{ script: string; stdinExact: boolean | undefined; stdinLen: number }> = [];
+  const run: FsRun = async (script, options) => {
+    calls.push({ script, stdinExact: options.stdinExact, stdinLen: options.stdin?.byteLength ?? 0 });
+    return {
+      exitCode: 0,
+      stdout: `WRITTEN\t${sha(options.stdin ?? new Uint8Array())}\t${options.stdin?.byteLength ?? 0}\n`,
+      stderr: "",
+      timedOut: false,
+      truncated: false,
+    };
+  };
+  const saved = await writeFileAt(windowsBox, "C:\\Users\\box\\note.txt", "hello world", null, run);
+  assert.equal(saved.error, null);
+  const savedEmpty = await writeFileAt(windowsBox, "C:\\Users\\box\\empty.txt", "", null, run);
+  assert.equal(savedEmpty.error, null);
+  assert.equal(calls[0]!.stdinExact, true);
+  assert.match(calls[0]!.script, /\$rem=11;/);
+  assert.equal(calls[1]!.stdinExact, undefined);
+  assert.ok(!calls[1]!.script.includes("OpenStandardInput"));
+});

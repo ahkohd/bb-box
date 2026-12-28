@@ -65,13 +65,14 @@ process.on("message", (m) => {
     }
     child.on("error", (e) => send({ op: "error", id: m.id, message: e.message, code: e.code }));
     child.on("exit", (code, signal) => send({ op: "exit", id: m.id, code, signal }));
-    child.on("close", (code, signal) => { child.bbClosed = true; children.delete(m.id); send({ op: "close", id: m.id, code, signal }); });
+    child.on("close", (code, signal) => { child.bbClosed = true; child.stdin?.destroy(); children.delete(m.id); send({ op: "close", id: m.id, code, signal }); });
     return;
   }
   const child = children.get(m.id);
   if (!child) return;
   if (m.op === "in") child.stdin?.write(Buffer.from(m.data));
   else if (m.op === "end") child.stdin?.end();
+  else if (m.op === "drop_in") child.stdin?.destroy();
   else if (m.op === "kill") signalOnceStarted(child, m.signal);
   else if (m.op === "drop") { child.stdout?.destroy(); child.stderr?.destroy(); }
 });
@@ -100,6 +101,7 @@ class ForkedChild extends EventEmitter implements ChildLike {
   readonly #id: number;
   readonly #helper: Helper;
   readonly argv: readonly string[];
+  #closed = false;
 
   constructor(id: number, helper: Helper, argv: readonly string[]) {
     super();
@@ -107,6 +109,7 @@ class ForkedChild extends EventEmitter implements ChildLike {
     this.#helper = helper;
     this.argv = argv;
     this.stdin = new Writable({
+      autoDestroy: false,
       write: (chunk: Buffer, _encoding, done) => {
         helper.send({ op: "in", id, data: new Uint8Array(chunk) });
         done();
@@ -114,6 +117,10 @@ class ForkedChild extends EventEmitter implements ChildLike {
       final: (done) => {
         helper.send({ op: "end", id });
         done();
+      },
+      destroy: (error, done) => {
+        if (!this.stdin.writableFinished) helper.send({ op: "drop_in", id });
+        done(error);
       },
     });
     // bb-box destroys the output streams when it has what it wants: the helper reads no more.
@@ -148,6 +155,8 @@ class ForkedChild extends EventEmitter implements ChildLike {
         this.emit("exit", message.code, message.signal);
         return;
       case "close":
+        if (this.#closed) return;
+        this.#closed = true;
         this.stdout.end();
         this.stderr.end();
         this.emit("close", message.code, message.signal);
@@ -157,12 +166,15 @@ class ForkedChild extends EventEmitter implements ChildLike {
 
   /** The helper ended: the child is gone with it. */
   lost(): void {
-    if (this.exitCode !== null || this.signalCode !== null) return;
-    this.signalCode = "SIGKILL";
-    this.emit("exit", null, "SIGKILL");
+    if (this.#closed) return;
+    this.#closed = true;
+    const exited = this.exitCode !== null || this.signalCode !== null;
+    if (!exited) this.signalCode = "SIGKILL";
+    this.stdin.destroy();
+    if (!exited) this.emit("exit", null, "SIGKILL");
     this.stdout.end();
     this.stderr.end();
-    this.emit("close", null, "SIGKILL");
+    this.emit("close", this.exitCode, this.signalCode);
   }
 }
 

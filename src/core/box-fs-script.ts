@@ -1,4 +1,5 @@
 import type { GuestOs } from "../transports/types.ts";
+import { WRITE_STALL_MS, copyStdinToFile } from "../transports/powershell-stdin.ts";
 
 export const LIST_CAP = 5_000;
 export const OPEN_BYTES = 4 * 1024 * 1024;
@@ -228,8 +229,8 @@ export function rangeScript(os: GuestOs, path: string, start: number, length: nu
 
 export type WriteMode = "guard" | "overwrite";
 
-export function writeScript(os: GuestOs, path: string, expected: string, mode: WriteMode): string {
-  if (os === "windows") return windowsWrite(path, expected, mode);
+export function writeScript(os: GuestOs, path: string, expected: string, mode: WriteMode, stdinBytes?: number): string {
+  if (os === "windows") return windowsWrite(path, expected, mode, stdinBytes);
   return posixWrite(path, expected, mode);
 }
 
@@ -340,7 +341,11 @@ function posixWrite(path: string, expected: string, mode: WriteMode): string {
   );
 }
 
-function windowsWrite(path: string, expected: string, mode: WriteMode): string {
+function windowsWrite(path: string, expected: string, mode: WriteMode, stdinBytes?: number): string {
+  const readStdin =
+    stdinBytes === undefined
+      ? "$bbFilesStream = [IO.File]::Create($bbFilesTmp); try { [Console]::OpenStandardInput().CopyTo($bbFilesStream) } finally { $bbFilesStream.Close() }; "
+      : `${copyStdinToFile("$bbFilesTmp", stdinBytes, WRITE_STALL_MS, "bb-box: writing the file did not finish: ")}; `;
   return (
     "$ErrorActionPreference = 'Stop'; $bbFilesTmp = $null; try { " +
     `$bbFilesPath = ${ps(path)}; $bbFilesMode = ${ps(mode)}; $bbFilesExpected = ${ps(expected)}; ` +
@@ -354,8 +359,7 @@ function windowsWrite(path: string, expected: string, mode: WriteMode): string {
     "try { $bbFilesIn.CopyTo($bbFilesOut) } finally { $bbFilesIn.Close() } } finally { $bbFilesOut.Close() }; " +
     "return $true } catch {} }; return $false }; " +
     "$bbFilesTmp = [IO.Path]::GetTempFileName(); " +
-    "$bbFilesStream = [IO.File]::Create($bbFilesTmp); " +
-    "try { [Console]::OpenStandardInput().CopyTo($bbFilesStream) } finally { $bbFilesStream.Close() }; " +
+    readStdin +
     "if (Test-Path -LiteralPath $bbFilesPath -PathType Container) { Remove-Item -LiteralPath $bbFilesTmp -Force; \"ERR`tis-directory\"; exit 0 }; " +
     "if (Test-Path -LiteralPath $bbFilesPath -PathType Leaf) { " +
     "if ($bbFilesMode -eq 'guard') { " +

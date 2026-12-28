@@ -421,7 +421,7 @@ export async function setMode(command: CommandTransport, size: DisplaySize, sign
   if (!Number.isInteger(width) || !Number.isInteger(height) || width < 1 || height < 1) {
     throw new Error(`The desktop cannot be ${width} by ${height} pixels.`);
   }
-  const result = await command.run(desktopScript(modeScript(width, height, seconds), RESIZE_TIMEOUT_MS), { timeoutMs: RESIZE_TIMEOUT_MS + 5_000, signal, maxOutputBytes: 4096 });
+  const result = await command.run(desktopScript(modeScript(width, height, seconds), RESIZE_TIMEOUT_MS, undefined, 0), { timeoutMs: RESIZE_TIMEOUT_MS + 5_000, signal, maxOutputBytes: 4096 });
   if (result.exitCode !== 0) {
     throw new Error(`Windows could not set the desktop to ${width}x${height}: ${result.stderr.trim() || `exit code ${result.exitCode}.`}`);
   }
@@ -465,7 +465,7 @@ const POINTER_HELPER = helper("pointer", POINTER_SOURCE, "BbPointer", "bbPointer
 export async function windowsPointer(command: CommandTransport, shown: boolean, signal?: AbortSignal): Promise<void> {
   const script = `${POINTER_HELPER}
 $bbPointer::${shown ? "Show" : "Hide"}()`;
-  const result = await command.run(desktopScript(script, POINTER_TIMEOUT_MS), { timeoutMs: POINTER_TIMEOUT_MS + 5_000, signal, maxOutputBytes: 4096 });
+  const result = await command.run(desktopScript(script, POINTER_TIMEOUT_MS, undefined, 0), { timeoutMs: POINTER_TIMEOUT_MS + 5_000, signal, maxOutputBytes: 4096 });
   if (result.exitCode !== 0) throw new Error(`Windows' pointer could not be ${shown ? "shown" : "hidden"}: ${result.stderr.trim() || `exit code ${result.exitCode}.`}`);
 }
 

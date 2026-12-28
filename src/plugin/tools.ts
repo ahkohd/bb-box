@@ -733,9 +733,12 @@ export function sceneWords(plan: ClipPlan): string[] {
   ];
 }
 
-export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: number; runWaitMs?: number } = {}): void {
+export const DETACHED_JOB_CHECK_MS = 15_000;
+
+export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: number; runWaitMs?: number; detachCheckMs?: number } = {}): void {
   const registerTool = toolsForPurposes(bb);
   const runWaitMs = options.runWaitMs ?? RUN_WAIT_MS;
+  const detachCheckMs = options.detachCheckMs ?? DETACHED_JOB_CHECK_MS;
   const { boxes } = app;
 
   /**
@@ -979,13 +982,57 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
     },
   });
 
-  /** A command still running when box_run stopped waiting (#486): it goes on as a job, with its output so far. */
+  /** After box_run stops waiting (#486): checks the job, or errors when missing or silent. */
   const detached = async (owner: string, box: BoxRecord, job: string, signal: AbortSignal): Promise<PluginAgentToolResult> => {
-    const head = `The command still runs in box ${box.name} after ${Math.round(runWaitMs / 1000)} s, and goes on there as job ${job}: BB ends a tool call at about five minutes, so box_run returns before then.`;
-    const so = await boxes.job(owner, box.id, job, { signal, maxOutputBytes: RUN_OUTPUT_BYTES }).catch(() => null);
+    const waited = Math.round(runWaitMs / 1000);
+    const checkController = new AbortController();
+    const onAbort = () => checkController.abort(signal.reason);
+    if (signal.aborted) checkController.abort(signal.reason);
+    else signal.addEventListener("abort", onAbort, { once: true });
+    let checkTimer: ReturnType<typeof setTimeout> | undefined;
+    const checkTimedOut = new Promise<never>((_, reject) => {
+      checkTimer = setTimeout(() => {
+        const timeoutError = new Error("detached job check timed out");
+        checkController.abort(timeoutError);
+        reject(timeoutError);
+      }, detachCheckMs);
+    });
+    checkTimedOut.catch(() => undefined);
+    let so: Awaited<ReturnType<typeof boxes.job>>;
+    try {
+      const checking = boxes.job(owner, box.id, job, {
+        signal: checkController.signal,
+        maxOutputBytes: RUN_OUTPUT_BYTES,
+        timeoutMs: detachCheckMs,
+      });
+      checking.catch(() => undefined);
+      so = await Promise.race([checking, checkTimedOut]);
+    } catch {
+      const text = `Box ${box.name} did not answer after ${waited} s, so ${PRODUCT} does not know whether the command still runs there as job ${job}.`;
+      return {
+        content: [
+          {
+            type: "text",
+            text: `${text}${next(`box_status with box "${box.name}" says whether the box answers, and box_job with box "${box.name}" and job "${job}" reads the job once it does.`)}`,
+          },
+        ],
+        isError: true,
+      };
+    } finally {
+      clearTimeout(checkTimer);
+      signal.removeEventListener("abort", onAbort);
+    }
+    if (so.job === null) {
+      const text = `The command did not finish within ${waited} s, and box ${box.name} has no job ${job}.`;
+      return {
+        content: [{ type: "text", text: `${text}${next(`box_run runs commands in box "${box.name}".`)}` }],
+        isError: true,
+      };
+    }
     // It may have ended as box_run stopped waiting: then that is its result.
-    if (so?.job?.state === "ended") return `${outputText(`Exit code ${so.job.exitCode} in box ${box.name}, as job ${job}.`, so.job)}${next("box_run runs more commands in it.")}`;
-    const text = so?.job?.state === "running" ? outputText(`${head} The end of its output so far:`, so.job) : head;
+    if (so.job.state === "ended") return `${outputText(`Exit code ${so.job.exitCode} in box ${box.name}, as job ${job}.`, so.job)}${next("box_run runs more commands in it.")}`;
+    const head = `The command still runs in box ${box.name} after ${waited} s, and goes on there as job ${job}: BB ends a tool call at about five minutes, so box_run returns before then.`;
+    const text = outputText(`${head} The end of its output so far:`, so.job);
     return `${text}${next(`box_job with box "${box.name}" and job "${job}" gives its exit code and output once it ends.`)}`;
   };
 

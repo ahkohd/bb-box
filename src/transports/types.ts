@@ -237,6 +237,7 @@ export const DEFAULT_MAX_OUTPUT_BYTES = 128 * 1024;
 
 export interface RunOptions {
   readonly stdin?: string | Uint8Array;
+  readonly stdinExact?: boolean;
   readonly timeoutMs?: number;
   readonly signal?: AbortSignal;
   /** Output kept per stream. Beyond it, the head and tail are kept. */
@@ -255,6 +256,7 @@ export interface RunResult {
 
 export interface StreamOptions {
   readonly stdin?: string | Uint8Array;
+  readonly stdinExact?: boolean;
   readonly timeoutMs?: number;
   readonly signal?: AbortSignal;
   /** A transport that cannot stream calls it once per stream when the command exits. */

@@ -22,9 +22,18 @@
 // the next command reads, deletes and runs.
 
 import { randomBytes } from "node:crypto";
+import { STAGE_STALL_MS, WRITE_STALL_MS, copyStdinToFile } from "./powershell-stdin.ts";
+
+export { STAGE_STALL_MS, WRITE_STALL_MS, copyStdinToFile };
 
 /** The longest command sent on the command line, leaving room for sshd's shell and its arguments. */
 export const COMMAND_LIMIT = 32_000;
+export const STAGED_PRUNE_MINUTES = 10;
+export const NO_DETACH = "# bb-box-no-detach\n";
+export const PRUNE_STAGED =
+  `Get-ChildItem -File -LiteralPath ([IO.Path]::GetTempPath()) -Filter 'bb-box-*.ps1*' -ErrorAction Ignore|` +
+  `Where-Object{$_.Name -cmatch '^bb-box-[0-9a-f]{16}\\.ps1(?:\\.gone)?$' -and $_.LastWriteTimeUtc -lt [DateTime]::UtcNow.AddMinutes(-${STAGED_PRUNE_MINUTES})}|` +
+  `ForEach-Object{Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Ignore};`;
 const DETACHED_CONNECT_MS = 60_000;
 
 /** $PSStyle is PowerShell 7's; Windows PowerShell has none and no colours. */
@@ -88,24 +97,27 @@ const DETACH =
   "for($i=0;-not $pid0 -and $i -lt 50;$i++){$pid0=(Get-CimInstance Win32_Process -Filter ('ParentProcessId='+$r.ProcessId+' and Name='+[char]39+$n+[char]39)).ProcessId|Select-Object -First 1;if(-not $pid0){Start-Sleep -Milliseconds 100}};" +
   "if($pid0){$pid0}else{$r.ProcessId}};";
 
-const PRELUDE = `${SETTINGS}${DETACH}$global:LASTEXITCODE=0;`;
+export const PRELUDE = `${SETTINGS}${DETACH}$global:LASTEXITCODE=0;`;
+const OUTER_PRELUDE = `${SETTINGS}$global:LASTEXITCODE=0;`;
 
 /** Runs in the script's own scope after its last statement, where $? is that statement's. */
 const TRAILER = "if(-not $?){if($LASTEXITCODE){exit $LASTEXITCODE};exit 1}";
 
-function block(source: string): string {
-  return `${PRELUDE}& ([scriptblock]::Create(${source}));exit 0`;
+function block(source: string, detach = true): string {
+  return `${detach ? PRELUDE : OUTER_PRELUDE}& ([scriptblock]::Create(${source}));exit 0`;
 }
 
 /** The script with what reads its exit, as the box runs it. */
 export function scriptText(script: string): string {
-  return `${script}\n${TRAILER}`;
+  const body = script.startsWith(NO_DETACH) ? script.slice(NO_DETACH.length) : script;
+  return `${body}\n${TRAILER}`;
 }
 
 /** The command that runs `script`, which may be longer than COMMAND_LIMIT. */
 export function powershellCommand(script: string): string {
+  const detach = !script.startsWith(NO_DETACH);
   const encoded = Buffer.from(scriptText(script), "utf8").toString("base64");
-  return block(`[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encoded}'))`);
+  return block(`[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encoded}'))`, detach);
 }
 
 /** A name for a staged script, in the box user's temp directory. */
@@ -118,17 +130,32 @@ function stagedPath(name: string): string {
 }
 
 /** Writes stdin, the bytes of scriptText, to the staged script `name`. */
-export function stageCommand(name: string): string {
-  return `${stagedPath(name)}$f=[IO.File]::Create($p);try{[Console]::OpenStandardInput().CopyTo($f)}finally{$f.Close()}`;
+export function stageCommand(name: string, bytes: number, stallMs: number = STAGE_STALL_MS): string {
+  const cleanup = "if($f){Remove-Item -LiteralPath $p -Force -ErrorAction Ignore};Remove-Item -LiteralPath ($p+'.gone') -Force -ErrorAction Ignore";
+  const markCheck = "$m=$p+'.gone';if(Test-Path -LiteralPath $m){Remove-Item -LiteralPath $p,$m -Force -ErrorAction Ignore}";
+  return `${stagedPath(name)}${copyStdinToFile("$p", bytes, stallMs, "bb-box: the command did not run: ", cleanup)};${markCheck};${PRUNE_STAGED}`;
+}
+
+export function removeStagedCommand(names: string | readonly string[]): string {
+  const list = (typeof names === "string" ? [names] : names).map(literal).join(",");
+  return (
+    `$t=[IO.Path]::GetTempPath();foreach($n in @(${list})){` +
+    "$p=Join-Path $t $n;$m=$p+'.gone';[IO.File]::WriteAllBytes($m,[byte[]]@());" +
+    "if(Test-Path -LiteralPath $p){try{Remove-Item -LiteralPath $p -Force -ErrorAction Stop;Remove-Item -LiteralPath $m -Force -ErrorAction Ignore}catch{}}}"
+  );
 }
 
 /** Reads the staged script `name`, deletes it and runs it. */
-export function stagedCommand(name: string): string {
-  return `${stagedPath(name)}$s=[IO.File]::ReadAllText($p,[Text.Encoding]::UTF8);Remove-Item -LiteralPath $p;${block("$s")}`;
+export function stagedCommand(name: string, detach = true): string {
+  return (
+    `${stagedPath(name)}` +
+    `try{$s=[IO.File]::ReadAllText($p,[Text.Encoding]::UTF8)}catch{[Console]::Error.WriteLine('bb-box: the command did not run: '+$_.Exception.Message);exit 1};` +
+    `Remove-Item -LiteralPath $p -ErrorAction Ignore;${block("$s", detach)}`
+  );
 }
 
 function literal(value: string): string {
-  return `'${value.replaceAll("'", "''")}'`;
+  return `'${value.replace(/['\u2018-\u201b]/g, "$&$&")}'`;
 }
 
 /**
@@ -145,22 +172,22 @@ function onFile(path: string, body: string): string {
 }
 
 /** Writes stdin, byte for byte, to `path`, creating parent directories. */
-export function writeFileScript(path: string): string {
+export function writeFileScript(path: string, bytes: number, stallMs: number = WRITE_STALL_MS): string {
   return onFile(
     path,
     "$null=[IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($p));" +
-      "$f=[IO.File]::Create($p);try{[Console]::OpenStandardInput().CopyTo($f)}finally{$f.Close()}",
+      copyStdinToFile("$p", bytes, stallMs, "bb-box: writing the file did not finish: "),
   );
 }
 
 /** Prints the file's SHA-256 in lower-case hex and its size in bytes, as "<sha256> <bytes>" (#492). */
 const PRINT_HASH = "[Console]::Out.Write((Get-FileHash -Algorithm SHA256 -LiteralPath $t).Hash.ToLower()+' '+(Get-Item -LiteralPath $t).Length)";
 
-export function writeFileSummedScript(path: string): string {
+export function writeFileSummedScript(path: string, bytes: number, stallMs: number = WRITE_STALL_MS): string {
   return onFile(
     path,
     "$null=[IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($p));" +
-      `$f=[IO.File]::Create($p);try{[Console]::OpenStandardInput().CopyTo($f)}finally{$f.Close()};$t=$p;${PRINT_HASH}`,
+      `${copyStdinToFile("$p", bytes, stallMs, "bb-box: writing the file did not finish: ")};$t=$p;${PRINT_HASH}`,
   );
 }
 
@@ -249,7 +276,7 @@ export function carryingScript(variable: string, scriptFile: string): string {
   return `('${variable}=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('''+[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(${variable}))+'''));'+${scriptFile})`;
 }
 
-export function desktopScript(script: string, timeoutMs: number | undefined, carried?: string): string {
+export function desktopScript(script: string, timeoutMs: number | undefined, carried?: string, stdinBytes?: number): string {
   const timeout =
     timeoutMs === undefined
       ? ""
@@ -259,13 +286,19 @@ export function desktopScript(script: string, timeoutMs: number | undefined, car
     $bbExit = 1
   }
 `;
+  const writeStdin =
+    stdinBytes === 0
+      ? String.raw`[IO.File]::WriteAllBytes("$bbDir\in", [byte[]]@())`
+      : stdinBytes !== undefined && stdinBytes > 0
+        ? copyStdinToFile('"$bbDir\\in"', stdinBytes, STAGE_STALL_MS, "bb-box: the command did not run: ", "Remove-Item -Recurse -Force -LiteralPath $bbDir -ErrorAction Ignore")
+        : String.raw`$bbFile = [IO.File]::Create("$bbDir\in")
+[Console]::OpenStandardInput().CopyTo($bbFile)
+$bbFile.Close()`;
   return String.raw`$ErrorActionPreference = 'Stop'
 $bbId = 'bb-box-' + [guid]::NewGuid().ToString('n')
 $bbDir = Join-Path ([IO.Path]::GetTempPath()) $bbId
 New-Item -ItemType Directory -Path $bbDir | Out-Null
-$bbFile = [IO.File]::Create("$bbDir\in")
-[Console]::OpenStandardInput().CopyTo($bbFile)
-$bbFile.Close()
+${writeStdin}
 Set-Content -LiteralPath "$bbDir\run.ps1" -Value ${carried === undefined ? literal(powershellCommand(script)) : carryingScript(carried, literal(powershellCommand(script)))}
 Set-Content -LiteralPath "$bbDir\run.cmd" -Value @(
   ('@type nul >"' + $bbDir + '\started"'),

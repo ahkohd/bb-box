@@ -24,8 +24,29 @@
 // line $FAKE_GROUP holds, so what it starts ends with the test process,
 // though a timeout kills only this (#320).
 import { spawnSync } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+
+function readExactStdin(bytes) {
+  if (bytes <= 0) return Buffer.alloc(0);
+  const out = Buffer.alloc(bytes);
+  let offset = 0;
+  while (offset < bytes) {
+    let n;
+    try {
+      n = readSync(0, out, offset, bytes - offset, null);
+    } catch (error) {
+      if (error && error.code === "EAGAIN") {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+        continue;
+      }
+      throw error;
+    }
+    if (n <= 0) break;
+    offset += n;
+  }
+  return out.subarray(0, offset);
+}
 import { ownedFoldersEnv, pathWithHostStubs, refusalForRealHostTools } from "./host-stubs.mjs";
 
 function appendLog(root, line) {
@@ -126,12 +147,53 @@ if (existsSync(join(root, "windows", host))) {
   }
   const tmp = join(home, "tmp");
   mkdirSync(tmp, { recursive: true });
-  const stage = /GetTempPath\(\)\) '([^']+)';\$f=/.exec(command);
-  const staged = /GetTempPath\(\)\) '([^']+)';\$s=/.exec(command);
+  const stage = /GetTempPath\(\)\) '([^']+)';(?:\$f=.*\$rem=(\d+);|\[IO\.File\]::WriteAllBytes\(\$p,\[byte\[\]\]@\(\)\))/.exec(command);
+  const removeStagedBatch = /^\$t=\[IO\.Path\]::GetTempPath\(\);foreach\(\$n in @\(([^)]+)\)\)\{\$p=Join-Path \$t \$n;/.exec(command);
+  const staged = /GetTempPath\(\)\) '([^']+)';(?:try\{)?\$s=/.exec(command);
   const encoded = /FromBase64String\('([A-Za-z0-9+/=]*)'\)/.exec(command);
-  if (stage) {
-    writeFileSync(join(tmp, stage[1]), readFileSync(0));
+  if (removeStagedBatch) {
+    const removeOverride = join(root, "remove-override", host);
+    if (existsSync(removeOverride)) {
+      const override = spawnSync("sh", [removeOverride], { cwd: home, stdio: "inherit" });
+      if (override.signal) process.kill(process.pid, override.signal);
+      if (override.status !== 0) process.exit(override.status ?? 1);
+    }
+    for (const match of removeStagedBatch[1].matchAll(/'([^']+)'/g)) {
+      const filePath = join(tmp, match[1]);
+      const markPath = `${filePath}.gone`;
+      writeFileSync(markPath, "");
+      if (existsSync(filePath)) {
+        rmSync(filePath, { force: true });
+        rmSync(markPath, { force: true });
+      }
+    }
     process.exit(0);
+  }
+  if (stage) {
+    const stageOverride = join(root, "stage-override", host);
+    if (existsSync(stageOverride)) {
+      const override = spawnSync("sh", [stageOverride, stage[1], stage[2] ?? "0"], { cwd: home, stdio: "inherit" });
+      if (override.signal) process.kill(process.pid, override.signal);
+      process.exit(override.status ?? 1);
+    }
+    const bytes = stage[2] === undefined ? 0 : Number(stage[2]);
+    const filePath = join(tmp, stage[1]);
+    writeFileSync(filePath, readExactStdin(bytes));
+    const markPath = `${filePath}.gone`;
+    if (existsSync(markPath)) {
+      rmSync(filePath, { force: true });
+      rmSync(markPath, { force: true });
+    }
+    process.exit(0);
+  }
+  if (staged && existsSync(join(root, "staged-refuse", host))) {
+    rmSync(join(root, "staged-refuse", host), { force: true });
+    refuse();
+  }
+  if (staged && existsSync(join(root, "staged-override", host))) {
+    const override = spawnSync("sh", [join(root, "staged-override", host), staged[1]], { cwd: home, stdio: "inherit" });
+    if (override.signal) process.kill(process.pid, override.signal);
+    process.exit(override.status ?? 1);
   }
   const text = staged ? readFileSync(join(tmp, staged[1]), "utf8") : encoded ? Buffer.from(encoded[1], "base64").toString("utf8") : command;
   if (staged) rmSync(join(tmp, staged[1]));
