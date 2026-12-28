@@ -2451,7 +2451,12 @@ test("the sweep keeps your machines, and restores a lost one to you under its na
 });
 
 test("the sweep keeps spares, restores a lost one as a spare, and releases those no kind keeps or no claim can take (032)", async () => {
-  const world = setup();
+  const world = setup({}, {
+    projectOf: async (threadId) => {
+      if (threadId === SPARES) throw new Error("Thread not found");
+      return null;
+    },
+  });
   world.general = { ...world.general, spares: { linux: 2 } };
   // BB knows no thread of that ID; the sweep never asks.
   world.threads.set(SPARES, "ended");

@@ -1758,8 +1758,16 @@ interface SpareClaim {
   readonly stamp: string | undefined;
 }
 
+interface EnvFileBuilt {
+  readonly env: string;
+  readonly names: readonly string[];
+  readonly allOf: readonly (readonly string[])[];
+  readonly project?: AccessProject;
+  readonly known: boolean;
+}
+
 function listedInEnvFile(names: EnvFileNames): string {
-  return JSON.stringify([names.names, names.allOf, names.project?.names ?? []]);
+  return JSON.stringify([names.names, names.allOf, names.project?.names.length ? names.project : null]);
 }
 const RECOVERY_READ_MS = 15_000;
 const indexKey = (boxId: string) => `index/${boxId}`;
@@ -3624,10 +3632,11 @@ export class Boxes {
         const taken = new Set((await this.list(OPERATOR)).filter((box) => box.state !== "gone").map((box) => box.name));
         const name = isMachineName(current.name) && !taken.has(current.name) ? current.name : generateName(await this.#liveNames(taken), this.#random);
         const yours: BoxRecord = { ...current, threadId: OPERATOR, projectId: null, name };
+        const stamp = await this.#deps.kv.get<string>(envFileKey(current.id));
         await this.#deps.kv.set(indexKey(yours.id), OPERATOR);
         await this.#write(yours);
         await this.#deps.kv.delete(recordKey(SPARES, yours.id));
-        return { box: yours, from: current.name };
+        return { box: yours, spare: current, stamp, from: current.name };
       }),
     );
     if (!moved) return false;
@@ -3640,7 +3649,10 @@ export class Boxes {
         (started) => this.#renamed(started, from),
         (error) => this.#deps.logError("start a spare that is yours", error),
       );
-    } else this.#renamed(box, from);
+    } else {
+      if (box.state === "ready") await this.#giveNewHolderAccess(moved.spare, box, moved.stamp);
+      this.#renamed(box, from);
+    }
     return true;
   }
 
@@ -6973,6 +6985,10 @@ export class Boxes {
   ): Promise<void> {
     const fresh = options?.fresh ?? Symbol();
     const built = await this.#envFileBuilt(box, fresh, options?.skipHolder, options?.refreshHolder);
+    await this.#writeBuilt(box, built, signal);
+  }
+
+  async #writeBuilt(box: BoxRecord, built: EnvFileBuilt | undefined, signal?: AbortSignal): Promise<void> {
     if (built === undefined) throw new BoxError("unreachable", `${PRODUCT} could not work out the access of box ${box.name}, so it wrote no access file there.`);
     const transport = (await this.#backend(box).transports(box.guest!, box.kind)).command;
     if (!transport) throw new BoxError("unsupported", `${PRODUCT} cannot run commands in box ${box.name}: its kind has no command transport.`);
@@ -7031,23 +7047,26 @@ export class Boxes {
     }
   }
 
-  async #holderHasNames(before: BoxRecord, after: BoxRecord, stamp: string | undefined): Promise<boolean> {
+  async #handedNames(before: BoxRecord, after: BoxRecord, stamp: string | undefined): Promise<{ readonly same: boolean; readonly held: boolean }> {
     const [old, next] = await Promise.all([this.#stampNames(before), this.#stampNames(after)]);
-    return old.known && next.known && stamp === envFileStamp(before, old.names, old.allOf, old.project) && listedInEnvFile(old) === listedInEnvFile(next);
+    const same = old.known && next.known && listedInEnvFile(old) === listedInEnvFile(next);
+    return { same, held: same && stamp === envFileStamp(before, old.names, old.allOf, old.project) };
   }
 
   async #giveNewHolderAccess(before: BoxRecord, after: BoxRecord, stamp: string | undefined): Promise<string | null> {
     if (!this.#deps.accessNames || !isEnrolledReadyBox(after)) return null;
     const given = (async (): Promise<string | null> => {
-      const namesStand = await this.#holderHasNames(before, after, stamp);
+      const { same, held } = await this.#handedNames(before, after, stamp);
+      let built: EnvFileBuilt | undefined;
       try {
-        await this.writeAccess(after);
+        built = await this.#envFileBuilt(after, Symbol());
+        await this.#writeBuilt(after, built);
       } catch (error) {
         this.#deps.logError("update the env file", error);
-        await this.#dropEnvFile(after);
-        return sentence(describeError(error, "Writing its env file"));
+        await this.#dropEnvFile(after, built?.env, same);
+        return same ? null : sentence(describeError(error, "Writing its env file"));
       }
-      if (!namesStand) await this.#deps.awaitAccess?.(after);
+      if (!held) await this.#deps.awaitAccess?.(after);
       return null;
     })().catch((error) => {
       this.#deps.logError("update the env file", error);
@@ -7057,11 +7076,12 @@ export class Boxes {
     return given;
   }
 
-  async #dropEnvFile(box: BoxRecord): Promise<void> {
+  async #dropEnvFile(box: BoxRecord, wanted: string | undefined, sameNames: boolean): Promise<void> {
     try {
       await this.clearEnvFileStamp(box.id);
+      if (wanted === undefined && sameNames) return;
       const transport = (await this.#backend(box).transports(box.guest!, box.kind)).command;
-      await transport?.run(accessFileRemoval(box.capabilities.os), { timeoutMs: 30_000, maxOutputBytes: 4096 });
+      await transport?.run(accessFileRemoval(box.capabilities.os, wanted), { timeoutMs: 30_000, maxOutputBytes: 4096 });
     } catch (error) {
       this.#deps.logError("remove the old env file", error);
     }
@@ -7087,7 +7107,7 @@ export class Boxes {
         }).catch((error) => this.#deps.logError("update the env file", error));
         continue;
       }
-      if (this.#deps.refreshHolder && box.threadId !== SPARES && (info.names.length > 0 || info.allOf.length > 0)) {
+      if (this.#deps.refreshHolder && box.threadId !== SPARES) {
         holderRefreshes.push(this.#deps.refreshHolder(box, info, { fresh }).catch((error) => this.#deps.logError("access holder", error)));
       }
     }
@@ -7149,7 +7169,7 @@ export class Boxes {
     fresh?: symbol,
     skipHolder?: boolean,
     refreshHolder?: boolean,
-  ): Promise<{ readonly env: string; readonly names: readonly string[]; readonly allOf: readonly (readonly string[])[]; readonly project?: AccessProject; readonly known: boolean } | undefined> {
+  ): Promise<EnvFileBuilt | undefined> {
     const variables: Record<string, string> = {
       BB_BOX_ID: box.id,
       BB_BOX_NAME: box.name,
@@ -7633,7 +7653,7 @@ export class Boxes {
     const kind = this.#offeredKinds(backend).find((candidate) => candidate.id === kindId);
     const answers = power === "stopped" ? false : await this.#answers(backend, guest, kindId, signal);
     const yours = owner.threadId === OPERATOR;
-    const projectId = yours ? null : ((await this.#deps.projectOf?.(owner.threadId)) ?? null);
+    const projectId = ownedByThread(owner.threadId) ? ((await this.#deps.projectOf?.(owner.threadId)) ?? null) : null;
     // A thread's own box is BB's machine for the thread still, and must not
     // enrol as another (#127). When BB does not say, the guest waits for the next sweep.
     const machine = yours ? null : ((await this.#deps.machineOf?.(owner.boxId)) ?? null);

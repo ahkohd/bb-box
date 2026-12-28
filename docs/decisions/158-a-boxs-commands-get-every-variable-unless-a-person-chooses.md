@@ -17,9 +17,10 @@ Status: accepted, 27 December 2026. Supersedes [155](155-a-boxs-commands-get-onl
 4. **Your own machines keep every name**, also while transferred to a thread.
 5. **What cannot be read passes nothing.** A stored choice can be unreadable, as when a later version wrote it. If the `variables` part is not an object or has an unknown key, no BB variable passes to any filtered box. An unreadable `everyBox` passes nothing to the boxes that follow it. An unreadable `projects` passes nothing to any box with a project. An unreadable entry passes nothing to that project's boxes. One parser in `src/core/variables.ts` gives each choice or says it is unreadable.
 6. **One filter at the end of `resolveAccess`.** It filters `names`, the `allOf` groups and `project.names` on every path, so a name that does not pass is absent from the env file, the access holder, the env-file stamp and the enrolment wait. It also gives the names BB has that do not pass, which `box_status`, `box_acquire`, `bb box status` and the box page name.
-7. **A new holder has its names at once.** A claim of a spare and a transfer between threads write the env file and the holder before they return when the new holder lists other names than the file holds, and wait for `GH_TOKEN` as a new box does.
-8. **Saving, late commands and unknown projects.** A save that changes `variables` rewrites ready boxes' env files at once. A command that ends after such a change drops a stale env-file stamp. A new box, a fork, a transfer and a restored record are refused, or wait, while BB cannot say the thread's project.
-9. **Settings, CLI and import.** The settings page's Variables page, `bb box variables list` and `bb box variables set` show and change the choices, with names only. No value is ever read, shown or logged.
+7. **A new holder has its names at once.** A claim of a spare and a transfer between threads write the env file and the holder before they return and wait for `GH_TOKEN` as a new box does when the new holder lists other names than the file holds. When the write fails, the claim or transfer reports it only if the new holder lists other names, or the variables of another project, than the old one did. Otherwise it goes through, and the sweep writes the file.
+8. **A failed write.** A command that cannot write its env file keeps the old one only when it already holds what the command wants. Otherwise it removes it, and does not read it even when it cannot remove it.
+9. **Saving, late commands and unknown projects.** A save that changes `variables` rewrites ready boxes' env files at once. A command that ends after such a change drops a stale env-file stamp. A new box, a fork, a transfer and a restored record are refused, or wait, while BB cannot say the thread's project.
+10. **Settings, CLI and import.** The settings page's Variables page, `bb box variables list` and `bb box variables set` show and change the choices, with names only. No value is ever read, shown or logged.
 
 ## Consequences
 
@@ -35,3 +36,4 @@ Limits:
 - A box that is busy, starting or handed to another thread during a save gets its new env file with its next command, or at the next sweep, about 3 minutes later.
 - While BB cannot list its variable names, the last known names are filtered. Commands follow a changed choice at once. The env file follows with the box's next command, or at the first sweep after BB answers.
 - A claim of a stopped spare rewrites the env file as the box starts, not before the claim returns.
+- On Windows, a desktop command runs in a process of its own. If its env file can be neither written nor removed, it still reads the old one.
