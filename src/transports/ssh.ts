@@ -683,7 +683,8 @@ export class Ssh {
       this.#options.loginBackoff || this.#options.onConnected
         ? (code: number | null, stderr: string) => this.#recordDirectResult(access, code, stderr, true)
         : undefined;
-    return openRoute({ type: "command", argv: [this.binary, ...this.args(access, command)], ...(onExit ? { onExit } : {}) }, signal);
+    const share = os === "windows" ? DIRECT_ONLY_SHARE_ARGS : [];
+    return openRoute({ type: "command", argv: [this.binary, ...this.args(access, command, share)], ...(onExit ? { onExit } : {}) }, signal);
   }
 
   /** Runs `remoteCommand` in the box user's shell. It returns when that shell exits, even if it left something running. */

@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, wri
 import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { boxFileSum, BOX_FILE_SUM_TIMEOUT_MS } from "../src/core/copy.ts";
+import { boxFileSum, BOX_FILE_SUM_TIMEOUT_MS, writePart } from "../src/core/copy.ts";
 import { readFileScript, readFileSummedScript, scriptText, splitSummedRead, stageCommand, stagedCommand, writeFileScript, writeFileSummedScript, writePartScript } from "../src/transports/powershell.ts";
 import { CommandLine, EndMark, READ_STALL_MS, READ_TIMEOUT_MS, endMarked } from "../src/transports/process.ts";
 import { waitUntilAnswers } from "../src/transports/ready.ts";
@@ -1707,6 +1707,27 @@ process.stdin.on("end", () => {
   const writeEntries = log().filter((entry) => !entry.control).slice(beforeWrite);
   assert.equal(writeEntries.length, 2);
   assert.ok(writeEntries.every((entry) => entry.args.some((arg) => arg.startsWith("ControlPath="))));
+
+  const transport = new SshTransport(ssh, target, "windows");
+  const beforeParts = log().filter((entry) => !entry.control).length;
+  const bigChunk = Buffer.alloc(14_000, 0x61);
+  const smallChunk = Buffer.from("b");
+  const [bigSum, smallSum] = await Promise.all([
+    writePart(transport, "windows", "big.bin", (async function* () { yield bigChunk; })()),
+    writePart(transport, "windows", "small.bin", (async function* () { yield smallChunk; })()),
+  ]);
+  assert.equal(bigSum.bytes, 14_000);
+  assert.equal(smallSum.bytes, 1);
+  const partEntries = log().filter((entry) => !entry.control).slice(beforeParts);
+  assert.equal(partEntries.length, 2);
+  for (const partEntry of partEntries) {
+    assert.ok(partEntry.args.includes("ControlMaster=no"));
+    assert.ok(partEntry.args.includes("ControlPath=none"));
+    const resolved = spawnSync("ssh", ["-G", "-F", wildcardConfig, ...partEntry.args, partEntry.target], { encoding: "utf8" });
+    assert.equal(resolved.status, 0, resolved.stderr);
+    assert.match(resolved.stdout, /^controlmaster (?:false|no)$/m);
+    assert.doesNotMatch(resolved.stdout, /^controlpath (?!none$)/m);
+  }
 
   await ssh.dispose();
 });
