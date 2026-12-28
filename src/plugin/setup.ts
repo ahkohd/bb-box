@@ -1768,9 +1768,9 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
       if (!found) throw new BoxError("not_found", `BB machine ${hostId} has no Docker desktop image to build for ${kind}: its Docker is off, or that image is set already.`);
       const kept = await boxes.keptFromThread({ threadId, backend: found.backend, backendLabel: backends.statuses().find((status) => status.id === found.backend)?.label ?? found.backend }, "it builds no desktop for this thread");
       if (kept) throw kept;
+      const projectId = ownedByThread(threadId) ? await api.projectOf(threadId) : null;
       const result = await configuration.apply(withDesktopImage(document, found.backend, kind), document.revision);
       if (!result.ok) return result;
-      const projectId = await api.projectOf(threadId).catch(() => null);
       desktopProblems.delete(threadId);
       desktopsAwaited.add(hostId);
       // The box is made once the image is built; the panel shows the build until then, and a failed build says why.

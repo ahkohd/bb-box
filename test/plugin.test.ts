@@ -56,6 +56,7 @@ import { fakeDaemon, fakeFfmpeg, joined, tempDir, testContext } from "./helpers.
 import { dockerConfig, fakeDockerHost } from "./fake-docker.ts";
 import { dockerDriver } from "../src/backends/docker/index.ts";
 import { DockerBackend } from "../src/backends/docker/backend.ts";
+import { DOCKER_KEYS } from "../src/backends/docker/config.ts";
 import { stoppedTwiceWords } from "../src/device/ios-driver.ts";
 import { wholeCardsOffForFork } from "../src/core/gpu.ts";
 
@@ -11592,4 +11593,40 @@ test("a box a person adds is refused, and not recorded with no project, while BB
   world.threadErrors.delete(THREAD);
   await harness.behavior.callRpc("acquire", { threadId: THREAD, kind: "linux" });
   assert.equal((await app.boxes.list(THREAD))[0]?.projectId, PROJECT);
+});
+
+test("Build and create changes nothing while BB cannot say which project the thread is in, and gives the box that project once it can", async (t) => {
+  const KIND = "linux-desktop-cpu";
+  const root = tempDir("desktop-on-demand");
+  const { harness, app, world } = await start({ "fake-enabled": false }, {
+    drivers: [{ ...dockerDriver, create: (_config, context) => new FakeBackend({ root, id: context.id, storage: context.storage, installId: context.installId, warm: context.warm, kinds: [{ ...FAKE_KINDS[0]!, id: KIND }] }) }],
+  });
+  t.after(() => harness.lifecycle.dispose());
+  const before = app.configuration.exported();
+  const applied = await app.configuration.apply({
+    ...before,
+    variables: { everyBox: { pass: "all" }, projects: { [PROJECT]: { pass: "none" } } },
+    backends: [{ id: "docker", type: "docker", enabled: true, fields: { host: "bb:host-1", [DOCKER_KEYS.desktopImage]: "" } }],
+  }, before.revision);
+  assert.ok(applied.ok, JSON.stringify(applied));
+  app.dockerImages.ensure = async () => ({ state: "built", targets: [], detail: null, startedAt: 0, endedAt: 0 });
+  const desktopImage = () => app.configuration.document.backends[0]!.fields[DOCKER_KEYS.desktopImage];
+  const build = (threadId: string) => harness.behavior.callRpc("setup.desktop", { threadId, hostId: "host-1" }).then((said) => JSON.stringify(said), String);
+
+  world.threadErrors.set(THREAD, new Error("BB did not answer"));
+  assert.match(await build(THREAD), new RegExp(`BB could not say which project thread ${THREAD} is in, so nothing was changed\\.`));
+  assert.equal(desktopImage(), "");
+  assert.deepEqual(await app.boxes.list(THREAD), []);
+
+  world.threadErrors.delete(THREAD);
+  await build(THREAD);
+  assert.equal(desktopImage(), undefined);
+  await until("the desktop box", async () => (await app.boxes.list(THREAD)).length === 1);
+  assert.equal((await app.boxes.list(THREAD))[0]!.projectId, PROJECT);
+
+  const turnedOff = app.configuration.exported();
+  await app.configuration.apply({ ...turnedOff, backends: [{ id: "docker", type: "docker", enabled: true, fields: { host: "bb:host-1", [DOCKER_KEYS.desktopImage]: "" } }] }, turnedOff.revision);
+  await build("operator");
+  await until("the operator's desktop box", async () => (await app.boxes.list("operator")).length === 1);
+  assert.equal((await app.boxes.list("operator"))[0]!.projectId, null);
 });
