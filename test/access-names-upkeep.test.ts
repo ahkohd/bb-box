@@ -1288,6 +1288,37 @@ for (const failure of ["the rewrite fails and leaves the old file", "the box can
   });
 }
 
+test("after a save's env file write fails, going back to the earlier choice writes the file again with no command run", async (t) => {
+  const daemon = await fakeDaemon([{ DUMMY_A: "a", DUMMY_B: "b" }]);
+  t.after(daemon.stop);
+  const { harness, app, state, acquire, envFilePath } = await enrolledBoxBeside(daemon.parent, { everyBox: { pass: "all" } });
+  t.after(() => harness.lifecycle.dispose());
+  state.machineVariables = ["DUMMY_A", "DUMMY_B"];
+  state.projectVariables = [];
+  const box = await acquire();
+  await app.boxes.sweep();
+  const path = envFilePath(box.guest!.ref);
+  const withEvery = readFileSync(path, "utf8");
+  const save = async (variables: VariablesConfig) => {
+    const document = app.configuration.exported();
+    assert.equal((await app.configuration.apply({ ...document, variables }, document.revision)).ok, true);
+  };
+
+  let full = true;
+  const transportsOf = state.backend!.transports.bind(state.backend!);
+  state.backend!.transports = async (guest, kind) => {
+    const transports = await transportsOf(guest, kind);
+    const command = transports.command!;
+    return { ...transports, command: { ...command, run: (script, options) => command.run(full ? `mv() { return 1; }; ${script}` : script, options) } };
+  };
+  await save({ everyBox: { pass: "only", names: ["DUMMY_B"] } });
+  await waitUntil("the failed write removes the old file", async () => !existsSync(path));
+
+  full = false;
+  await save({ everyBox: { pass: "all" } });
+  await waitUntil("the file is written again", async () => existsSync(path) && readFileSync(path, "utf8") === withEvery);
+});
+
 test("a command after a transfer to a box whose env folder is read-only does not source the old file", async (t) => {
   const daemon = await fakeDaemon([{ BUILD_MODE: "from-a" }]);
   t.after(daemon.stop);
