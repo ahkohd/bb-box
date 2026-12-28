@@ -964,6 +964,22 @@ test("box_run surfaces a failed Windows staging SshError as what it is for both 
   const recovered = await timeoutPlugin.tool("box_run", { box: timeoutBox, command: "Write-Output ok" });
   assert.equal(isError(recovered), false, text(recovered));
   assert.match(text(recovered), /^Exit code 0/);
+
+  writeFileSync(timeoutOverride, "#!/bin/sh\necho 'Connection reset by peer' >&2\nexit 255\n", { mode: 0o755 });
+  const beforeResetLog = timeoutCase.log().filter((entry) => !entry.control).length;
+  const reset = await timeoutPlugin.tool("box_run", { box: timeoutBox, command: longCommand });
+  assert.equal(isError(reset), true, text(reset));
+  assert.equal(
+    text(reset),
+    "Running the command failed: The command did not run: Connection reset by peer\n\nNext: box_status gives the box's state.",
+  );
+  assert.doesNotMatch(text(reset), /Exit code 255|unreachable|does not answer|still runs|goes on/i);
+  const resetLog = timeoutCase.log().filter((entry) => !entry.control).slice(beforeResetLog);
+  assert.equal(resetLog.length, 2, "one failed staging call and one probe, with no staged execution");
+  assert.ok(resetLog.every((entry) => !entry.command.includes("ReadAllText")));
+  const resetStatus = text(await timeoutPlugin.tool("box_status", { box: timeoutBox }));
+  assert.match(resetStatus, /State: ready/);
+  assert.doesNotMatch(resetStatus, /does not answer|unreachable/i);
 });
 
 test("a command whose box stops answering as BB Box stops for a deploy, as a Docker box on a BB machine does when BB stops the relay first, names its job (#415)", async (t) => {

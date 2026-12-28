@@ -207,6 +207,7 @@ const SHARE_RETRY_MS = 5_000;
 const SHARE_START_TIMEOUT_MS = 15_000;
 export const STAGE_TIMEOUT_MS = 60_000;
 const STAGING_PREFIX = /^bb-box:\s*the command did not run:\s*/i;
+const DIRECT_ONLY_SHARE_ARGS: readonly string[] = ["-o", "ControlMaster=no", "-o", "ControlPath=none"];
 const REMOVAL_RACING_SOCKETS = { recursive: true, force: true, maxRetries: 10, retryDelay: 50 } as const;
 
 function stdinByteLength(stdin: string | Uint8Array | undefined): number {
@@ -585,8 +586,9 @@ export class Ssh {
       options.signal.throwIfAborted();
     }
     if (!lease) this.#throwIfLoginBackedOff(access);
+    const share = options.directOnly ? DIRECT_ONLY_SHARE_ARGS : (lease?.args ?? []);
     try {
-      const result = await task(lease?.args ?? [], lease === null);
+      const result = await task(share, lease === null);
       lease?.done(failed(result));
       return result;
     } catch (error) {
@@ -666,8 +668,17 @@ export class Ssh {
   /** Runs `remoteCommand` with its stdin and stdout as the channel, over `ssh -T`, and in PowerShell on Windows, as run does. */
   async spawn(access: SshAccess, remoteCommand: string, signal?: AbortSignal, os?: GuestOs): Promise<ByteChannel> {
     this.#throwIfLoginBackedOff(access);
-    const command = os === "windows" ? await this.#powershell(access, remoteCommand, { signal }) : remoteCommand;
-    if (typeof command !== "string") throw new SshError(`The command could not start: ${command.stderr.trim() || `exit ${command.exitCode}`}`);
+    let command = remoteCommand;
+    if (os === "windows") {
+      try {
+        command = await this.#powershell(access, remoteCommand, { signal });
+      } catch (error) {
+        if (error instanceof SshError && error.failure?.exitCode === 255) {
+          throw new SshError(`The command could not start: ${error.failure.stderr?.trim() || "exit 255"}`, error.failure);
+        }
+        throw error;
+      }
+    }
     const onExit =
       this.#options.loginBackoff || this.#options.onConnected
         ? (code: number | null, stderr: string) => this.#recordDirectResult(access, code, stderr, true)
@@ -678,7 +689,6 @@ export class Ssh {
   /** Runs `remoteCommand` in the box user's shell. It returns when that shell exits, even if it left something running. */
   async run(access: SshAccess, remoteCommand: string, options: RunOptions = {}, os?: GuestOs): Promise<RunResult> {
     const command = os === "windows" ? await this.#powershell(access, remoteCommand, options) : remoteCommand;
-    if (typeof command !== "string") return command;
     return this.#leased(
       access,
       { ...options, directOnly: bypassesShareForWindowsStdin(os, options.stdin) },
@@ -700,10 +710,6 @@ export class Ssh {
   /** Runs `remoteCommand` and passes its output on as it arrives. */
   async stream(access: SshAccess, remoteCommand: string, options: StreamOptions, os?: GuestOs): Promise<{ exitCode: number | null; timedOut: boolean }> {
     const command = os === "windows" ? await this.#powershell(access, remoteCommand, options) : remoteCommand;
-    if (typeof command !== "string") {
-      if (command.stderr) options.onOutput(Buffer.from(command.stderr), "stderr");
-      return { exitCode: command.exitCode, timedOut: command.timedOut };
-    }
     return this.#leased(
       access,
       { ...options, directOnly: bypassesShareForWindowsStdin(os, options.stdin) },
@@ -735,10 +741,9 @@ export class Ssh {
   /**
    * The command that runs a PowerShell script. One too long for Windows'
    * command line is first written to a file in the box, over stdin; when
-   * that fails with exit 255, its result stands for the script's; otherwise
-   * it throws an SshError stating that the command did not run.
+   * that fails, it throws an SshError stating that the command did not run.
    */
-  async #powershell(access: SshAccess, script: string, options: { timeoutMs?: number; signal?: AbortSignal }): Promise<string | RunResult> {
+  async #powershell(access: SshAccess, script: string, options: { timeoutMs?: number; signal?: AbortSignal }): Promise<string> {
     const command = powershellCommand(script);
     if (command.length <= COMMAND_LIMIT) return command;
     const detach = !script.startsWith(NO_DETACH);
@@ -751,11 +756,14 @@ export class Ssh {
     const staged = await this.#leased(
       access,
       staging,
-      (share) => this.#line(access, "windows", share).run(stageCommand(name, payload.length, stallMs), staging),
+      async (share, direct) => {
+        const result = await this.#line(access, "windows", share).run(stageCommand(name, payload.length, stallMs), staging);
+        if (direct) this.#recordDirectResult(access, result.exitCode, result.stderr, false);
+        return result;
+      },
       (result) => result.exitCode !== 0 || result.timedOut,
     );
     if (staged.exitCode === 0) return stagedCommand(name, detach);
-    if (staged.exitCode === 255) return staged;
     if (staged.timedOut) {
       throw new SshError(`The command did not run: sending its text to the box timed out after ${Math.max(1, Math.round(timeoutMs / 1000))} s.`, {
         kind: "timed_out",
@@ -866,9 +874,23 @@ export class Ssh {
 
   /** The command for a Windows file copy's script, whose stdin or stdout is the file's bytes. */
   async #fileScript(access: SshAccess, script: string, action: string, options: { timeoutMs?: number; signal?: AbortSignal }): Promise<string> {
-    const command = await this.#powershell(access, script, options);
-    if (typeof command !== "string") throw new SshError(failure(action, command));
-    return command;
+    try {
+      return await this.#powershell(access, script, options);
+    } catch (error) {
+      if (error instanceof SshError && error.failure) {
+        throw new SshError(
+          failure(action, {
+            exitCode: error.failure.exitCode,
+            timedOut: error.failure.kind === "timed_out",
+            stderr: error.failure.stderr ?? "",
+            durationMs: 0,
+            truncated: false,
+          }),
+          error.failure,
+        );
+      }
+      throw error;
+    }
   }
 
   async probe(access: SshAccess, signal?: AbortSignal, os?: GuestOs): Promise<boolean> {
@@ -1064,7 +1086,10 @@ export class SshTransport implements CommandTransport {
       await this.#reachable(result.exitCode, options.signal, access);
       return result;
     } catch (error) {
-      if (error instanceof SshError && ssh.isLoginBackedOff(access)) throw new TransportError("unreachable", error.message);
+      if (error instanceof SshError) {
+        if (ssh.isLoginBackedOff(access)) throw new TransportError("unreachable", error.message);
+        if (error.failure?.exitCode === 255) await this.#reachable(255, options.signal, access);
+      }
       throw error;
     }
   }
@@ -1077,7 +1102,10 @@ export class SshTransport implements CommandTransport {
       await this.#reachable(result.exitCode, options.signal, access);
       return result;
     } catch (error) {
-      if (error instanceof SshError && ssh.isLoginBackedOff(access)) throw new TransportError("unreachable", error.message);
+      if (error instanceof SshError) {
+        if (ssh.isLoginBackedOff(access)) throw new TransportError("unreachable", error.message);
+        if (error.failure?.exitCode === 255) await this.#reachable(255, options.signal, access);
+      }
       throw error;
     }
   }

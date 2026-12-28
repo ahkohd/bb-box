@@ -216,18 +216,48 @@ test("a script too long for Windows' command line goes to a file in the box firs
   assert.deepEqual([streamed.exitCode, output.join("")], [4, "on"]);
 });
 
-test("a long script whose staging fails gives the staging's result", async () => {
-  const { ssh, log, down, windows } = fakeSsh();
+test("a long script whose staging fails reports that the command did not run and checks reachability on exit 255", async () => {
+  const { ssh, log, down, windows, dir } = fakeSsh();
   windows("192.0.2.32");
   down("192.0.2.32");
-  const result = await ssh.run(at("192.0.2.32"), `: ${"x".repeat(40_000)}`, {}, "windows");
-  assert.equal(result.exitCode, 255);
-  assert.match(result.stderr, /Connection refused/);
+  await assert.rejects(
+    ssh.run(at("192.0.2.32"), `: ${"x".repeat(40_000)}`, {}, "windows"),
+    (error: unknown) => error instanceof SshError && error.failure?.exitCode === 255 && /The command did not run: .*Connection refused/.test(error.message),
+  );
   assert.equal(log().length, 1, "the script is not run");
-  const output: string[] = [];
-  const streamed = await ssh.stream(at("192.0.2.32"), `: ${"x".repeat(40_000)}`, { onOutput: (chunk, from) => output.push(`${from}: ${Buffer.from(chunk).toString()}`) }, "windows");
-  assert.equal(streamed.exitCode, 255);
-  assert.match(output.join(""), /^stderr: ssh: connect to host 192\.0\.2\.32 port 22: Connection refused/);
+  await assert.rejects(
+    ssh.stream(at("192.0.2.32"), `: ${"x".repeat(40_000)}`, { onOutput: () => {} }, "windows"),
+    (error: unknown) => error instanceof SshError && error.failure?.exitCode === 255 && /The command did not run: .*Connection refused/.test(error.message),
+  );
+  assert.equal(log().length, 2, "the streamed script is not run");
+
+  const transport = new SshTransport(ssh, at("192.0.2.32"), "windows");
+  await assert.rejects(
+    transport.run(`: ${"x".repeat(40_000)}`),
+    (error: unknown) => error instanceof TransportError && error.code === "unreachable",
+  );
+  await assert.rejects(
+    transport.stream(`: ${"x".repeat(40_000)}`, { onOutput: () => {} }),
+    (error: unknown) => error instanceof TransportError && error.code === "unreachable",
+  );
+
+  const resetHost = "192.0.2.39";
+  windows(resetHost);
+  mkdirSync(join(dir, "stage-override"), { recursive: true });
+  writeFileSync(join(dir, "stage-override", resetHost), "#!/bin/sh\necho 'Connection reset by peer' >&2\nexit 255\n", { mode: 0o755 });
+  const resetTransport = new SshTransport(ssh, at(resetHost), "windows");
+  const beforeReset = log().length;
+  await assert.rejects(
+    resetTransport.run(`: ${"x".repeat(40_000)}`),
+    (error: unknown) => error instanceof SshError && error.message === "The command did not run: Connection reset by peer",
+  );
+  await assert.rejects(
+    resetTransport.stream(`: ${"x".repeat(40_000)}`, { onOutput: () => {} }),
+    (error: unknown) => error instanceof SshError && error.message === "The command did not run: Connection reset by peer",
+  );
+  const resetEntries = log().slice(beforeReset).filter((entry) => entry.target === `box@${resetHost}`);
+  assert.equal(resetEntries.length, 4, "each failed staging is followed by one reachability probe and no staged execution");
+  assert.ok(resetEntries.every((entry) => !entry.command.includes("ReadAllText")));
 });
 
 test("a command spawned on a Windows box runs in PowerShell, with its stdin and stdout as the channel", async () => {
@@ -1649,7 +1679,8 @@ process.stdin.on("end", () => {
   assert.equal(userStdin.exitCode, 0);
   assert.equal(userStdin.stdout, "user-bytes");
   const userRunEntry = log().filter((entry) => !entry.control)[beforeUserStdin]!;
-  assert.ok(!userRunEntry.args.some((arg) => arg.startsWith("ControlPath=")));
+  assert.ok(userRunEntry.args.includes("ControlMaster=no"));
+  assert.ok(userRunEntry.args.includes("ControlPath=none"));
 
   const beforeStreamStdin = log().filter((entry) => !entry.control).length;
   const chunks: string[] = [];
@@ -1657,7 +1688,17 @@ process.stdin.on("end", () => {
   assert.equal(streamed.exitCode, 0);
   assert.equal(chunks.join(""), "stream-bytes");
   const userStreamEntry = log().filter((entry) => !entry.control)[beforeStreamStdin]!;
-  assert.ok(!userStreamEntry.args.some((arg) => arg.startsWith("ControlPath=")));
+  assert.ok(userStreamEntry.args.includes("ControlMaster=no"));
+  assert.ok(userStreamEntry.args.includes("ControlPath=none"));
+
+  const wildcardConfig = join(dir, "ssh_config");
+  writeFileSync(wildcardConfig, "Host *\n  ControlMaster auto\n  ControlPath ~/.ssh/cm-%C\n  ControlPersist 5m\n");
+  for (const directEntry of [userRunEntry, userStreamEntry]) {
+    const resolved = spawnSync("ssh", ["-G", "-F", wildcardConfig, ...directEntry.args, directEntry.target], { encoding: "utf8" });
+    assert.equal(resolved.status, 0, resolved.stderr);
+    assert.match(resolved.stdout, /^controlmaster (?:false|no)$/m);
+    assert.doesNotMatch(resolved.stdout, /^controlpath (?!none$)/m);
+  }
 
   powershell(host, FILES);
   const beforeWrite = log().filter((entry) => !entry.control).length;
