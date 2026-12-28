@@ -1597,7 +1597,7 @@ test("Windows staging and file-write scripts read an exact byte count with a per
     assert.match(script, /\$in\.ReadAsync\(\$buf,0,\[Math\]::Min\(\$buf\.Length,\$rem\)\)/);
     assert.match(script, /\$rt\.Wait\((?:30000|45000)\)/);
     assert.match(script, /if\(-not \$why\)\{\$f\.Flush\(\)\}\}catch\{\$e=\$_\.Exception;if\(\$e\.InnerException\)\{\$e=\$e\.InnerException\};\$why=\$e\.Message\.TrimEnd\('\.'\)\}finally\{if\(\$f\)\{try\{\$f\.Close\(\)\}catch\{if\(-not \$why\)\{\$e=\$_\.Exception;if\(\$e\.InnerException\)\{\$e=\$e\.InnerException\};\$why=\$e\.Message\.TrimEnd\('\.'\)\}\}\}\};/);
-    assert.match(script, /Remove-Item -LiteralPath \$p -Force -ErrorAction Ignore/);
+    assert.match(script, /if\(\$why\)\{if\(\$f\)\{Remove-Item -LiteralPath \$p -Force -ErrorAction Ignore\};/);
     assert.match(script, /\[Environment\]::Exit\(1\)/);
   }
   for (const emptyScript of [
@@ -1983,4 +1983,22 @@ test("a staged command whose final flush or close fails deletes the partial file
   assert.match(stderr, /bb-box: the command did not run: .+/);
   assert.equal(existsSync(stagedPath), false);
   assert.equal(readFileSync(sample, "utf8"), "previous");
+});
+
+test("a failed Windows file write on a read-only destination exits non-zero without deleting the existing file", () => {
+  const pwsh = spawnSync("pwsh", ["-NoProfile", "-Command", "exit 0"], { encoding: "utf8" });
+  if (pwsh.error || pwsh.status !== 0 || process.getuid?.() === 0) return;
+
+  for (const build of [writeFileSummedScript, writeFileScript]) {
+    const dir = tempDir("readonly-dest");
+    const sample = join(dir, "sample.txt");
+    writeFileSync(sample, "previous", { mode: 0o444 });
+    const run = spawnSync("pwsh", ["-NoProfile", "-NonInteractive", "-Command", build(sample, 3)], {
+      input: Buffer.from("new"),
+      encoding: "utf8",
+    });
+    assert.equal(run.status, 1, `${run.stdout}\n${run.stderr}`);
+    assert.equal(existsSync(sample), true);
+    assert.equal(readFileSync(sample, "utf8"), "previous");
+  }
 });

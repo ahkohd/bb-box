@@ -1335,7 +1335,7 @@ test("a Windows job stays under the command limit with 20 variable names, 50 fin
   assert.match(desktopScript("Write-Output ok", 5_000, undefined, 0), /\[IO\.File\]::WriteAllBytes\("\$bbDir\\in", \[byte\[\]\]@\(\)\)/);
   const desktopWithStdin = desktopScript("Write-Output ok", 5_000, undefined, 1234);
   assert.match(desktopWithStdin, /\$rem=1234;/);
-  assert.match(desktopWithStdin, /Remove-Item -Recurse -Force -LiteralPath \$bbDir -ErrorAction Ignore/);
+  assert.match(desktopWithStdin, /if\(\$why\)\{Remove-Item -Recurse -Force -LiteralPath \$bbDir -ErrorAction Ignore;/);
   assert.throws(() => command("windows", "ok", { job: { id: "0123456789ab", forget: ["../bad"], prune: false } }), /is not a job ID/);
 });
 
