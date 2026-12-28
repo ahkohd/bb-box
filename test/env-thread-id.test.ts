@@ -231,9 +231,9 @@ test("command drops an inherited BB_THREAD_ID before sourcing the env file, incl
   }
 
   const macDesktop = command("macos", 'printf "%s" "${BB_THREAD_ID-unset}"', { session: "desktop" });
-  assert.match(macDesktop, /unset BB_THREAD_ID; if \[ -r "\$HOME\/\.config\/bb-box\/env" \]; then \. "\$HOME\/\.config\/bb-box\/env"; fi;/);
+  assert.match(macDesktop, /unset BB_THREAD_ID; if \[ -r "\$HOME\/\.config\/bb-box\/env" \]; then if \[ -n "\$\{ZSH_VERSION-\}" \]; then \. /);
 
-  const winClear = "[Environment]::SetEnvironmentVariable('BB_THREAD_ID', $null); if (Test-Path -LiteralPath $bbBoxEnv) { . $bbBoxEnv }; ";
+  const winClear = "[Environment]::SetEnvironmentVariable('BB_THREAD_ID', $null); if (Test-Path -LiteralPath $bbBoxEnv) { try { for";
   assert.ok(command("windows", "Get-Process").includes(winClear));
   const winDesktop = command("windows", "Get-Process", { session: "desktop" });
   const desktopInner = Buffer.from(/FromBase64String\(''([A-Za-z0-9+/=]+)''\)/.exec(winDesktop)![1]!, "base64").toString("utf8");

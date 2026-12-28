@@ -1,6 +1,6 @@
 # 158: A box's commands get every variable BB has unless a person chooses otherwise
 
-Status: accepted, 27 December 2026. Supersedes [155](155-a-boxs-commands-get-only-the-variables-named-for-its-project.md). Partly supersedes [142](142-a-boxs-env-file-tracks-the-variable-names-bb-gives-it.md) and [143](143-the-access-holder-holds-only-fresh-listed-names-and-wins-over-workers.md) on which listed names pass.
+Status: accepted, 27 December 2026. Partly superseded by [159](159-a-command-loads-its-variables-from-the-text-it-carries.md), on what a command does when it cannot write its env file (point 8 and the last limit). Supersedes [155](155-a-boxs-commands-get-only-the-variables-named-for-its-project.md). Partly supersedes [142](142-a-boxs-env-file-tracks-the-variable-names-bb-gives-it.md) and [143](143-the-access-holder-holds-only-fresh-listed-names-and-wins-over-workers.md) on which listed names pass.
 
 ## Context
 

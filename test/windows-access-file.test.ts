@@ -10,7 +10,7 @@ import { READER_TYPE } from "../src/core/windows-access.ts";
 import { powershellCommand } from "../src/transports/powershell.ts";
 import { tempDir } from "./helpers.ts";
 
-test("a Windows access-file rewrite is PowerShell that checks the written SHA-256", () => {
+test("a Windows access-file rewrite is PowerShell that compares the written file with the text", () => {
   const env = envScript(
     "windows",
     {
@@ -21,11 +21,10 @@ test("a Windows access-file rewrite is PowerShell that checks the written SHA-25
     undefined,
     { BB_THREAD_ID: "thr_1" },
   );
-  const digest = createHash("sha256").update(env).digest("hex");
 
   const script = accessFileRewrite("windows", env);
 
-  const check = `if ((Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $HOME '.config/bb-box/env.ps1')).Hash.ToLowerInvariant() -ne '${digest}') { exit 1 }`;
+  const check = `if (-not (& $bbBoxHolds)) { exit 1 }`;
   assert.equal(script.slice(-check.length), check);
   assert.equal(script.includes("$env:BB_BOX_ID = ''bx_1''"), true);
   assert.equal(script.includes("if (-not $env:BB_THREAD_ID) { $env:BB_THREAD_ID = ''thr_1'' }"), true);

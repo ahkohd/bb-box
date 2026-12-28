@@ -10,7 +10,7 @@ import { createFakePluginHost, makeHostResponse, makeThreadResponse } from "@get
 import { OPERATOR, SPARES } from "../src/core/boxes.ts";
 import type { VariablesConfig } from "../src/core/document.ts";
 import { HOLDER_MARK, HOLDER_MARK_VALUE } from "../src/core/holder-mark.ts";
-import { command } from "../src/core/in-box.ts";
+import { ENV_FILE_UNWRITTEN } from "../src/core/in-box.ts";
 import { INSTALL_ID_KEY, newInstallId } from "../src/core/install.ts";
 import { setup } from "../src/plugin/setup.ts";
 import { fakeDriver, type FakeBackend } from "./fake-backend.ts";
@@ -1291,6 +1291,7 @@ for (const failure of ["the rewrite fails and leaves the old file", "the box can
     assert.equal(existsSync(envFilePath(box.guest!.ref)), false, "no old file stays for a new shell to source");
     const during = await app.boxes.run(OTHER_THREAD, box.name, 'printf %s "${BUILD_MODE:-no}"');
     assert.equal(during.result.stdout, "no");
+    assert.match(during.result.stderr, /env file is not written/);
 
     full = false;
     await app.boxes.sweep();
@@ -1406,21 +1407,30 @@ test("a sweep clears the names a holder kept when the call that should have clea
   assert.deepEqual(cleared, [false, true], "a cleared holder is left alone");
 });
 
-test("a command does not source an env file it could not replace or remove, with or without a job", async (t) => {
-  const home = mkdtempSync(join(tmpdir(), "bb-box-env-"));
-  const folder = join(home, ".config", "bb-box");
-  mkdirSync(folder, { recursive: true });
-  writeFileSync(join(folder, "env"), "export BUILD_MODE=old\n");
-  t.after(() => rmSync(home, { recursive: true, force: true }));
-  const path = `${toolsThatCannotChangeTheEnvFile(t)}:${process.env.PATH ?? "/usr/bin:/bin"}`;
-  for (const job of [undefined, { id: "0123456789ab", forget: [], prune: false }]) {
-    for (const timeoutMs of [undefined, 30_000]) {
-      const script = command("linux", 'printf %s "${BUILD_MODE:-no}"', { env: "export BUILD_MODE=new\n", ...(job ? { job } : {}), ...(timeoutMs ? { timeoutMs } : {}) });
-      const run = spawnSync("sh", ["-c", script], { encoding: "utf8", env: { PATH: path, HOME: home } });
-      assert.equal(run.stdout, "no", run.stderr);
-      assert.equal(readFileSync(join(folder, "env"), "utf8"), "export BUILD_MODE=old\n", "the old file could be neither replaced nor removed");
-    }
-  }
+test("a command that could not write the env file leaves no stamp, so the next sweep writes it", async (t) => {
+  const daemon = await fakeDaemon([{ MACHINE_VAR: "m" }]);
+  t.after(daemon.stop);
+  const { harness, app, state, acquire, envFilePath } = await enrolledBoxBeside(daemon.parent);
+  t.after(() => harness.lifecycle.dispose());
+  state.machineVariables = ["MACHINE_VAR"];
+  const box = await acquire();
+  await app.boxes.sweep();
+
+  let full = false;
+  const transportsOf = state.backend!.transports.bind(state.backend!);
+  state.backend!.transports = async (guest, kind) => {
+    const transports = await transportsOf(guest, kind);
+    const command = transports.command!;
+    return { ...transports, command: { ...command, run: (script, options) => command.run(full ? `mv() { return 1; }; ${script}` : script, options) } };
+  };
+  writeFileSync(envFilePath(box.guest!.ref), "");
+  full = true;
+  await app.boxes.run(THREAD, box.name, "true");
+  assert.equal(existsSync(envFilePath(box.guest!.ref)), false);
+
+  full = false;
+  await app.boxes.sweep();
+  assert.equal(existsSync(envFilePath(box.guest!.ref)), true);
 });
 
 async function spareWhoseEnvFileCannotBeRewritten(daemonParent: string, variables: VariablesConfig | undefined) {
@@ -1436,7 +1446,7 @@ async function spareWhoseEnvFileCannotBeRewritten(daemonParent: string, variable
       command: {
         ...command,
         run: async (script, options) =>
-          isEnvFileRewrite(script) ? { exitCode: 1, stdout: "", stderr: "No space left on device", timedOut: false, truncated: false, durationMs: 0 } : command.run(script, options),
+          isEnvFileRewrite(script) ? { exitCode: 1, stdout: "", stderr: `${ENV_FILE_UNWRITTEN}\r\n`, timedOut: false, truncated: false, durationMs: 0 } : command.run(script, options),
       },
     };
   };
@@ -1459,7 +1469,11 @@ test("a claim that changes names reports an env file that cannot be written", as
   const { harness, app, spare, envFilePath } = await spareWhoseEnvFileCannotBeRewritten(daemon.parent, { projects: { [PROJECT]: { pass: "none" } } });
   t.after(() => harness.lifecycle.dispose());
 
-  await assert.rejects(app.boxes.acquire({ threadId: THREAD, projectId: PROJECT, kind: "linux" }), /is acquired, but its env file is not written/);
+  await assert.rejects(app.boxes.acquire({ threadId: THREAD, projectId: PROJECT, kind: "linux" }), (error: Error) => {
+    assert.match(error.message, /is acquired, but its env file is not written/);
+    assert.doesNotMatch(error.message, /\.\./);
+    return true;
+  });
   assert.equal(existsSync(envFilePath(spare.guest!.ref)), false);
 });
 
@@ -1473,41 +1487,6 @@ test("a handover whose write fails keeps an env file that already holds what is 
   await app.boxes.keepSpares();
   assert.equal((await app.boxes.find(spare.id))!.threadId, OPERATOR);
   assert.equal(existsSync(envFilePath(spare.guest!.ref)), true);
-});
-
-function runWithEnvFile(t: TestContext, stored: string, prelude: string, script: string): string {
-  const home = mkdtempSync(join(tmpdir(), "bb-box-env-"));
-  t.after(() => rmSync(home, { recursive: true, force: true }));
-  mkdirSync(join(home, ".config", "bb-box"), { recursive: true });
-  writeFileSync(join(home, ".config", "bb-box", "env"), stored);
-  const run = spawnSync("sh", ["-c", `${prelude}${script}`], { encoding: "utf8", env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home } });
-  return run.stdout;
-}
-
-const PRINT_BUILD_MODE = 'printf %s "${BUILD_MODE:-no}"';
-
-const decodedScript = (script: string) => Buffer.from(/FromBase64String\('([A-Za-z0-9+/=]+)'\)/.exec(script)![1]!, "base64").toString("utf8");
-
-test("a Windows command and its job load no env file after a write that failed and left a stale one", () => {
-  const session = command("windows", "x", { env: "new" });
-  assert.match(session, /\$bbBoxStale = \$true \}; .*if \(-not \$bbBoxStale -and \(Test-Path -LiteralPath \$bbBoxEnv\)\) \{ \. \$bbBoxEnv \}/);
-  const job = command("windows", "x", { env: "new", job: { id: "0123456789ab", forget: [], prune: false } });
-  assert.match(job, /\$\(if\(\$bbBoxStale\)\{'set BB_BOX_ENV_STALE=1&'\}\)\+/);
-  assert.match(decodedScript(decodedScript(job)), /if \(-not \$env:BB_BOX_ENV_STALE -and \(Test-Path -LiteralPath \$bbBoxEnv\)\) \{ \. \$bbBoxEnv \}/);
-});
-
-test("a command keeps its variables when it cannot write an env file that is already right", (t) => {
-  const env = "export BUILD_MODE=new\n";
-  assert.equal(runWithEnvFile(t, env, "mv() { return 1; }; ", command("linux", PRINT_BUILD_MODE, { env })), "new");
-});
-
-test("a command keeps variables when another command writes a different env file at the same time", (t) => {
-  const another = `mv() { command mv "$@"; printf 'export BUILD_MODE=other\\n' > "$HOME/.config/bb-box/env"; }; `;
-  assert.equal(runWithEnvFile(t, "export BUILD_MODE=old\n", another, command("linux", PRINT_BUILD_MODE, { env: "export BUILD_MODE=new\n" })), "other");
-});
-
-test("a command whose env file cannot be replaced does not source the old one", (t) => {
-  assert.equal(runWithEnvFile(t, "export BUILD_MODE=old\n", "mv() { return 1; }; ", command("linux", PRINT_BUILD_MODE, { env: "export BUILD_MODE=new\n" })), "no");
 });
 
 test("a user's machine keeps all variables unfiltered, including after transfer to a thread", async (t) => {

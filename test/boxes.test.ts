@@ -16,7 +16,7 @@ import { gunzipSync } from "node:zlib";
 import { join } from "node:path";
 import { BoxError, Boxes, ChangedHands, OPERATOR, SPARES, changedHandsForPanel, describeError, describeErrorForAgent, errorForAgent, extraFeatures, isUnansweredStart, machineName, resizingWords, restartSeconds, withDeviceChecked, type BoxRecord, type BoxesDeps, type SpareSettling, type ThreadLiveness } from "../src/core/boxes.ts";
 import type { GeneralConfig } from "../src/core/config.ts";
-import { ACCESS_CHECK_EXITS, DESKTOP_EXITS, JOBS_DIR, MAC_CLIPBOARD, MAC_LAUNCHER, WINDOWS_CLIPBOARD, accessCheck, accessSetup, accessSetupMs, clipboardCommands, command, envScript, jobScript, newJobId } from "../src/core/in-box.ts";
+import { ACCESS_CHECK_EXITS, ENV_NOT_LOADED, DESKTOP_EXITS, JOBS_DIR, MAC_CLIPBOARD, MAC_LAUNCHER, WINDOWS_CLIPBOARD, accessCheck, accessSetup, accessSetupMs, clipboardCommands, command, envScript, jobScript, newJobId } from "../src/core/in-box.ts";
 import { READER_SOURCE, READER_TYPE } from "../src/core/windows-access.ts";
 import { powershellCommand } from "../src/transports/powershell.ts";
 import { Capture, LOADS_ENV, endMarked } from "../src/transports/process.ts";
@@ -1287,11 +1287,11 @@ test("a Windows command with a job starts outside sshd's job, through WMI and cm
   assert.equal(script.match(/Win32_Process -MethodName Create -Arguments @\{[^}]*ProcessStartupInformation=\(New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @\{ShowWindow=\[uint16\]0\}\)\}/g)?.length, 2, "the job and its watchdog");
   assert.ok(!command("windows", "x", { job: { id: "0123456789ab", forget: [], prune: false } }).includes("taskkill"), "no timeout, no watchdog");
   assert.match(script, /exit \[int\]\(Get-Content -Raw -LiteralPath \$bbStatus\)$/);
-  assert.ok(script.includes("Set-Content -LiteralPath $bbBoxEnv -NoNewline -Value '$env:FOO = ''bar'''"), "the env file is written before the job starts");
+  assert.ok(script.startsWith("$bbBoxEnv = Join-Path $HOME '.config/bb-box/env.ps1'; $bbBoxText = '$env:FOO = ''bar'''; "), "the env file is written before the job starts");
   // The file the runner runs is the command as the transport would wrap it: the env file, the directory, the script.
-  const file = Buffer.from(/FromBase64String\('([A-Za-z0-9+/=]+)'\)\);/.exec(script)![1]!, "base64").toString("utf8");
+  const file = Buffer.from(/FromBase64String\('([A-Za-z0-9+/=]+)'\)\)\)\);/.exec(script)![1]!, "base64").toString("utf8");
   const inner = Buffer.from(/FromBase64String\('([A-Za-z0-9+/=]+)'\)/.exec(file)![1]!, "base64").toString("utf8");
-  assert.match(inner, /\. \$bbBoxEnv \}; Set-Location -LiteralPath 'C:\\work' -ErrorAction Stop; Get-Process\n/);
+  assert.match(inner, /Create\(\$bbBoxText\)\) \} catch .*; Set-Location -LiteralPath 'C:\\work' -ErrorAction Stop; Get-Process\n/);
   // A command in the desktop session has no job.
   assert.ok(!command("windows", "Get-Process", { session: "desktop", job: { id: "0123456789ab", forget: [], prune: false } }).includes("Start-Detached -Command"));
 
@@ -1323,9 +1323,9 @@ test("a Windows desktop command runs as a one-off scheduled task in the box user
   const env = envScript("windows", { BBX_ONE: "one" });
   const script = command("windows", "Get-Process", { session: "desktop", cwd: "C:\\work", env, timeoutMs: 1_500 });
   // The env file is written before the task starts, and the task's PowerShell reads it.
-  assert.ok(script.startsWith(`$bbBoxEnv = Join-Path $HOME '.config/bb-box/env.ps1'; New-Item -ItemType Directory -Force -Path (Split-Path $bbBoxEnv) | Out-Null; Set-Content`));
-  const inner = `$bbBoxEnv = Join-Path $HOME '.config/bb-box/env.ps1'; [Environment]::SetEnvironmentVariable('BB_THREAD_ID', $null); if (Test-Path -LiteralPath $bbBoxEnv) { . $bbBoxEnv }; Set-Location -LiteralPath 'C:\\work' -ErrorAction Stop; Get-Process`;
-  assert.ok(script.includes(`Set-Content -LiteralPath "$bbDir\\run.ps1" -Value '${powershellCommand(inner).replaceAll("'", "''")}'\n`), "the task runs the script as SSH would");
+  assert.ok(script.startsWith(`$bbBoxEnv = Join-Path $HOME '.config/bb-box/env.ps1'; $bbBoxText = `));
+  const inner = `[Environment]::SetEnvironmentVariable('BB_THREAD_ID', $null); try { . ([scriptblock]::Create($bbBoxText)) } catch { [Console]::Error.WriteLine('${ENV_NOT_LOADED.replaceAll("'", "''")}') }; Set-Location -LiteralPath 'C:\\work' -ErrorAction Stop; Get-Process`;
+  assert.ok(script.includes(`+'${powershellCommand(inner).replaceAll("'", "''")}')\n`), "the task runs the script as SSH would");
   assert.ok(script.includes("$bbTask.Principal.LogonType = 3\n"), "with the user's interactive logon");
   assert.ok(!script.includes("RunLevel"), "at the limited run level");
   // The task is outside sshd's job, so the script ends it itself.

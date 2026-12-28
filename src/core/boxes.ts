@@ -80,7 +80,7 @@ import type { GeneralConfig } from "./config.ts";
 import type { CheckId } from "./checks.ts";
 import { backendOffersKind, type ImageConfig } from "./document.ts";
 import { quote } from "../transports/process.ts";
-import { accessFileRemoval, accessFileRewrite, accessGroups, accessNames, accessProject, command, envScript, jobOutputIncomplete, jobScript, timedOutExits, type Access, type AccessProject, type Session } from "./in-box.ts";
+import { ENV_FILE_UNWRITTEN, accessFileRemoval, accessFileRewrite, accessGroups, accessNames, accessProject, command, envScript, jobOutputIncomplete, jobScript, timedOutExits, type Access, type AccessProject, type Session } from "./in-box.ts";
 import { generateName, isFriendlyName, isMachineName } from "./names.ts";
 import { FORK_SAFE_PROBE_MS, MARKER_WRITE_MS, forkVerdict, identityStatusScript, parseIdentityStatus, readForkSafe, readForkSeen, readsForkSafetyAtStop, writeIdentityMarker, type ForkSafety, type HeldIdentity, type StoppedForkSafety } from "./identity.ts";
 import { forksOn } from "./snapshot.ts";
@@ -6901,6 +6901,7 @@ export class Boxes {
         }),
       options.signal,
     ).finally(() => (access ? this.#dropOtherEnvFileStamp(box, access) : undefined));
+    if (result.stderr.includes(ENV_FILE_UNWRITTEN)) await this.clearEnvFileStamp(box.id).catch((error) => this.#deps.logError("drop the env file stamp", error));
     if (jobs && job) {
       for (const id of job.forget) jobs.received.delete(id);
       if (!jobOutputIncomplete(job.id, result.stderr)) jobs.received.add(job.id);
@@ -6994,7 +6995,7 @@ export class Boxes {
     if (!transport) throw new BoxError("unsupported", `${PRODUCT} cannot run commands in box ${box.name}: its kind has no command transport.`);
     await this.clearEnvFileStamp(box.id);
     const result = await transport.run(accessFileRewrite(box.capabilities.os, built.env), { timeoutMs: 30_000, signal, maxOutputBytes: 4096 });
-    if (result.exitCode !== 0) throw new BoxError("unreachable", `Writing the access file of box ${box.name} failed: ${result.stderr.trim() || `exit code ${result.exitCode}`}.`);
+    if (result.exitCode !== 0) throw new BoxError("unreachable", `Writing the access file of box ${box.name} failed: ${result.stderr.trim().replace(/\.+$/, "") || `exit code ${result.exitCode}`}.`);
     if (built.known) await this.#recordEnvFileStamp(box, this.#deps.accessNames ? built.names : [], this.#deps.accessNames ? built.allOf : [], this.#deps.accessNames ? built.project : undefined);
   }
 

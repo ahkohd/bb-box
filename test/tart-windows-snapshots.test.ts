@@ -49,7 +49,7 @@ function windowsGuest(ssh: ReturnType<typeof fakeSsh>, qemu: string): void {
       `case "$1" in`,
       `  *Stop-Computer*) echo off >> "$HOME/off"; [ ! -f "$HOME/unreachable" ] || exit 255; [ -f "$HOME/stuck" ] || kill "$(cat ${qemu}/vms/*/pid)"; echo "powering off";;`,
       `  *"Get-Process explorer"*) [ ! -f "$HOME/slow-desktop" ] || sleep 2; exit 0;;`,
-      `  *Set-Date*|*Add-Type*|*Get-Volume*|*Get-FileHash*) exit 0;;`,
+      `  *Set-Date*|*Add-Type*|*Get-Volume*|*bbBoxHolds*) exit 0;;`,
       `  *"Test-Path -LiteralPath"*bb-box-stream.exe*) exit 3;;`,
       `  *) exec sh -c "$1";;`,
       `esac`,
