@@ -975,7 +975,8 @@ test("box_run surfaces a failed Windows staging SshError as what it is for both 
   );
   assert.doesNotMatch(text(reset), /Exit code 255|unreachable|does not answer|still runs|goes on/i);
   const resetLog = timeoutCase.log().filter((entry) => !entry.control).slice(beforeResetLog);
-  assert.equal(resetLog.length, 2, "one failed staging call and one probe, with no staged execution");
+  assert.equal(resetLog.length, 3, "one failed staging call, one staged removal and one probe, with no staged execution");
+  assert.equal(resetLog.filter((entry) => entry.command.includes("foreach($n in @(")).length, 1);
   assert.ok(resetLog.every((entry) => !entry.command.includes("ReadAllText")));
   const resetStatus = text(await timeoutPlugin.tool("box_status", { box: timeoutBox }));
   assert.match(resetStatus, /State: ready/);

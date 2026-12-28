@@ -224,12 +224,12 @@ test("a long script whose staging fails reports that the command did not run and
     ssh.run(at("192.0.2.32"), `: ${"x".repeat(40_000)}`, {}, "windows"),
     (error: unknown) => error instanceof SshError && error.failure?.exitCode === 255 && /The command did not run: .*Connection refused/.test(error.message),
   );
-  assert.equal(log().length, 1, "the script is not run");
+  assert.ok(log().every((entry) => !entry.command.includes("ReadAllText")), "the script is not run");
   await assert.rejects(
     ssh.stream(at("192.0.2.32"), `: ${"x".repeat(40_000)}`, { onOutput: () => {} }, "windows"),
     (error: unknown) => error instanceof SshError && error.failure?.exitCode === 255 && /The command did not run: .*Connection refused/.test(error.message),
   );
-  assert.equal(log().length, 2, "the streamed script is not run");
+  assert.ok(log().every((entry) => !entry.command.includes("ReadAllText")), "the streamed script is not run");
 
   const transport = new SshTransport(ssh, at("192.0.2.32"), "windows");
   await assert.rejects(
@@ -256,8 +256,10 @@ test("a long script whose staging fails reports that the command did not run and
     (error: unknown) => error instanceof SshError && error.message === "The command did not run: Connection reset by peer",
   );
   const resetEntries = log().slice(beforeReset).filter((entry) => entry.target === `box@${resetHost}`);
-  assert.equal(resetEntries.length, 4, "each failed staging is followed by one reachability probe and no staged execution");
+  assert.equal(resetEntries.length, 6, "each failed staging is followed by one removal, one reachability probe and no staged execution");
+  assert.equal(resetEntries.filter((entry) => entry.command.includes("foreach($n in @(")).length, 2);
   assert.ok(resetEntries.every((entry) => !entry.command.includes("ReadAllText")));
+  await ssh.dispose();
 });
 
 test("a command spawned on a Windows box runs in PowerShell, with its stdin and stdout as the channel", async () => {
@@ -281,6 +283,7 @@ test("a command spawned on a Windows box runs in PowerShell, with its stdin and 
   windows("192.0.2.34");
   down("192.0.2.34");
   await assert.rejects(ssh.spawn(at("192.0.2.34"), `: ${"x".repeat(40_000)}`, undefined, "windows"), (error: unknown) => error instanceof SshError && /could not start: .*Connection refused/.test(error.message));
+  await ssh.dispose();
 });
 
 /** A sh stand-in for PowerShell that writes and reads files as BB Box's Windows file copies do, and runs any other script with sh. */
@@ -321,9 +324,10 @@ test("a Windows box's file copies run in PowerShell, with the file's bytes as th
   down("192.0.2.36");
   const long = "x".repeat(30_000);
   await assert.rejects(ssh.writeFile(at("192.0.2.36"), long, data, {}, "windows"), (error: unknown) => error instanceof SshError && error.message.startsWith(`Could not write ${long}: exit 255 (ssh: connect to host 192.0.2.36`));
-  assert.equal(log().filter((entry) => entry.target === "box@192.0.2.36").length, 1, "the copy is not run");
+  assert.ok(log().filter((entry) => entry.target === "box@192.0.2.36").every((entry) => !entry.command.includes("ReadAllText")), "the copy is not run");
   down("192.0.2.35");
   await assert.rejects(box.writeFile("x", data), (error: unknown) => error instanceof TransportError && error.code === "unreachable");
+  await ssh.dispose();
 });
 
 test("a Windows box's copy gives the file's size and SHA-256 from the same PowerShell, after the bytes it wrote or read, and a Linux box's gives none", async () => {
@@ -1939,6 +1943,13 @@ test("failed, refused, timed-out, killed or cancelled staged commands remove the
   );
   assert.deepEqual(stagedFiles(), []);
 
+  writeFileSync(overridePath, '#!/bin/sh\nhead -c "$2" > "tmp/$1"\nexit 255\n', { mode: 0o755 });
+  await assert.rejects(
+    ssh.run(target, longScript, { timeoutMs: 5_000 }, "windows"),
+    (error: unknown) => error instanceof SshError && error.message === "The command did not run: the connection that sent it ended.",
+  );
+  assert.deepEqual(stagedFiles(), []);
+
   const flagPath = join(dir, "stage-written");
   writeFileSync(overridePath, `#!/bin/sh\nprintf 'secret-value' > "tmp/$1"\n: > '${flagPath}'\nsleep 10\n`, { mode: 0o755 });
   const controller = new AbortController();
@@ -2191,6 +2202,83 @@ test("a late direct staging that succeeds after ssh.forget does not open a maste
   const afterRestart = await ssh.run(target, `: ${"x".repeat(40_000)}\necho restarted-ok`, { timeoutMs: 5_000 }, "windows");
   assert.equal(afterRestart.exitCode, 0);
   assert.equal(afterRestart.stdout, "restarted-ok\n");
+  await ssh.dispose();
+});
+
+test("a staged command waiting for a replacement master does not start after ssh.forget", async () => {
+  const { ssh, log, dir, home, windows, holdShare } = fakeSsh({ share: true });
+  const host = "192.0.2.88";
+  windows(host);
+  const target = at(host);
+  await ssh.answers(target, undefined, "windows");
+
+  mkdirSync(join(dir, "stage-override"), { recursive: true });
+  writeFileSync(
+    join(dir, "stage-override", host),
+    '#!/bin/sh\nhead -c "$2" > "tmp/$1"\ntouch ready\nwhile [ ! -f go ]; do sleep 0.02; done\nexit 0\n',
+    { mode: 0o755 },
+  );
+
+  const script = `: ${"x".repeat(40_000)}\ntouch ran`;
+  const run = ssh.run(target, script, { timeoutMs: 30_000 }, "windows");
+  const hostHome = home(host);
+  const readyDeadline = Date.now() + 5_000;
+  while (!existsSync(join(hostHome, "ready")) && Date.now() < readyDeadline) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.equal(existsSync(join(hostHome, "ready")), true);
+
+  const retired = await ssh.run(target, "exit 255", { timeoutMs: 5_000 }, "windows");
+  assert.equal(retired.exitCode, 255);
+  const releaseHold = holdShare(host);
+  writeFileSync(join(hostHome, "go"), "");
+
+  const masterDeadline = Date.now() + 5_000;
+  while (log().filter((entry) => entry.control === "master").length < 2 && Date.now() < masterDeadline) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.ok(log().filter((entry) => entry.control === "master").length >= 2);
+
+  await ssh.forget(target);
+  const sharedDir = join(dir, "shared");
+  assert.deepEqual(readdirSync(sharedDir), []);
+  const afterForgetOffset = log().length;
+
+  releaseHold();
+  await assert.rejects(
+    run,
+    (error: unknown) => error instanceof SshError && error.message === "The command did not run: the connection that sent it ended.",
+  );
+  await new Promise((resolve) => setTimeout(resolve, 200));
+
+  assert.deepEqual(log().slice(afterForgetOffset), []);
+  assert.equal(existsSync(join(hostHome, "ran")), false);
+  assert.deepEqual(readdirSync(sharedDir), []);
+
+  const stageHost = "192.0.2.89";
+  windows(stageHost);
+  const stageTarget = at(stageHost);
+  const releaseFirstHold = holdShare(stageHost);
+  const beforeFirstStage = log().length;
+  const firstStage = ssh.run(stageTarget, script, { timeoutMs: 300 }, "windows");
+  const firstMasterDeadline = Date.now() + 2_000;
+  while (
+    log().slice(beforeFirstStage).filter((entry) => entry.control === "master").length < 1 &&
+    Date.now() < firstMasterDeadline
+  ) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  const forgetFirst = ssh.forget(stageTarget);
+  await assert.rejects(
+    firstStage,
+    (error: unknown) => error instanceof SshError && error.message === "The command did not run: the connection that sent it ended.",
+  );
+  releaseFirstHold();
+  await forgetFirst;
+  assert.deepEqual(
+    log().slice(beforeFirstStage).filter((entry) => !entry.control && entry.target === `box@${stageHost}`),
+    [],
+  );
   await ssh.dispose();
 });
 

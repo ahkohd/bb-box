@@ -631,18 +631,20 @@ export class Ssh {
   /** Runs `task` with a place on the box's shared connection, when there is one. */
   async #leased<T>(
     access: SshAccess,
-    options: { timeoutMs?: number; signal?: AbortSignal; directOnly?: boolean },
+    options: { timeoutMs?: number; signal?: AbortSignal; directOnly?: boolean; generation?: number },
     task: (share: readonly string[], direct: boolean) => Promise<T>,
     failed: (result: T) => boolean,
   ): Promise<T> {
+    if (options.generation !== undefined) this.#throwIfForgotten(access, options.generation);
     const lease = options.directOnly ? null : await this.#lease(access, options.timeoutMs, options.signal);
     if (options.signal?.aborted) {
       lease?.done(false);
       options.signal.throwIfAborted();
     }
-    if (!lease) this.#throwIfLoginBackedOff(access);
     const share = options.directOnly ? DIRECT_ONLY_SHARE_ARGS : (lease?.args ?? []);
     try {
+      if (options.generation !== undefined) this.#throwIfForgotten(access, options.generation);
+      if (!lease) this.#throwIfLoginBackedOff(access);
       const result = await task(share, lease === null);
       lease?.done(failed(result));
       return result;
@@ -760,10 +762,13 @@ export class Ssh {
     let result: RunResult;
     try {
       if (options.signal?.aborted) options.signal.throwIfAborted();
-      if (prepared.staged) this.#throwIfForgotten(access, prepared.staged.generation);
       result = await this.#leased(
         access,
-        { ...options, directOnly: !exact && bypassesShareForWindowsStdin(os, options.stdin) },
+        {
+          ...options,
+          directOnly: !exact && bypassesShareForWindowsStdin(os, options.stdin),
+          ...(prepared.staged ? { generation: prepared.staged.generation } : {}),
+        },
         async (share, direct) => {
           let remoteRan = false;
           const ran = await this.#line(access, os, share, () => {
@@ -800,10 +805,13 @@ export class Ssh {
     let result: { exitCode: number | null; timedOut: boolean };
     try {
       if (options.signal?.aborted) options.signal.throwIfAborted();
-      if (prepared.staged) this.#throwIfForgotten(access, prepared.staged.generation);
       result = await this.#leased(
         access,
-        { ...options, directOnly: !exact && bypassesShareForWindowsStdin(os, options.stdin) },
+        {
+          ...options,
+          directOnly: !exact && bypassesShareForWindowsStdin(os, options.stdin),
+          ...(prepared.staged ? { generation: prepared.staged.generation } : {}),
+        },
         async (share, direct) => {
           let stderrSample = "";
           let remoteRan = false;
@@ -930,7 +938,7 @@ export class Ssh {
     try {
       staged = await this.#leased(
         access,
-        staging,
+        { ...staging, generation },
         async (share, direct) => {
           const result = await this.#line(access, "windows", share).run(stageCommand(name, payload.length, stallMs), staging);
           if (direct) this.#recordDirectResult(access, result.exitCode, result.stderr, false);
@@ -954,7 +962,7 @@ export class Ssh {
       this.#throwIfForgotten(access, generation);
       return { command: stagedCommand(name, detach), staged: stagedRef };
     }
-    if (staged.exitCode === null) await this.#removeStaged(access, stagedRef);
+    if (staged.exitCode === null || staged.exitCode === 255) await this.#removeStaged(access, stagedRef);
     const detail = staged.stderr.trim().replace(STAGING_PREFIX, "").split("\n").slice(-3).join(" ").slice(0, 400);
     const reason =
       detail ||
@@ -970,10 +978,9 @@ export class Ssh {
   async writeFile(access: SshAccess, path: string, data: Uint8Array, options: { mode?: string; timeoutMs?: number; signal?: AbortSignal } = {}, os?: GuestOs): Promise<void> {
     const prepared = os === "windows" ? await this.#fileScript(access, writeFileScript(path, data.byteLength), `write ${path}`, options) : undefined;
     try {
-      if (prepared?.staged) this.#throwIfForgotten(access, prepared.staged.generation);
       return await this.#leased(
         access,
-        options,
+        { ...options, ...(prepared?.staged ? { generation: prepared.staged.generation } : {}) },
         async (share, direct) => {
           await this.#line(access, os, share).writeFile(path, data, { ...options, script: prepared?.command, keepStdinOpen: os === "windows" && data.byteLength > 0 });
           if (direct) this.#recordDirectResult(access, 0, "");
@@ -990,10 +997,9 @@ export class Ssh {
   async readFile(access: SshAccess, path: string, options: { maxBytes: number; timeoutMs?: number; signal?: AbortSignal }, os?: GuestOs): Promise<Buffer> {
     const prepared = os === "windows" ? await this.#fileScript(access, readFileScript(path), `read ${path}`, options) : undefined;
     try {
-      if (prepared?.staged) this.#throwIfForgotten(access, prepared.staged.generation);
       return await this.#leased(
         access,
-        options,
+        { ...options, ...(prepared?.staged ? { generation: prepared.staged.generation } : {}) },
         async (share, direct) => {
           const bytes = await this.#line(access, os, share).readFile(path, {
             ...options,
@@ -1016,10 +1022,9 @@ export class Ssh {
     const prepared = await this.#fileScript(access, writeFileSummedScript(path, data.byteLength), `write ${path}`, options);
     let result: RunResult;
     try {
-      if (prepared.staged) this.#throwIfForgotten(access, prepared.staged.generation);
       result = await this.#leased(
         access,
-        options,
+        { ...options, ...(prepared.staged ? { generation: prepared.staged.generation } : {}) },
         (share) => this.#line(access, os, share).run(prepared.command, { stdin: data, keepStdinOpen: data.byteLength > 0, timeoutMs: options.timeoutMs ?? 120_000, signal: options.signal }),
         lost,
       );
@@ -1044,10 +1049,9 @@ export class Ssh {
     if (os !== "windows") return null;
     const prepared = await this.#fileScript(access, readFileSummedScript(path), `read ${path}`, options);
     try {
-      if (prepared.staged) this.#throwIfForgotten(access, prepared.staged.generation);
       return await this.#leased(
         access,
-        options,
+        { ...options, ...(prepared.staged ? { generation: prepared.staged.generation } : {}) },
         async (share) => {
           const output = await this.#line(access, os, share).readFile(path, {
             ...options,
